@@ -72,6 +72,9 @@ services:
     env_file: state/.state.env
     restart: unless-stopped
     environment: [POSTGRES_DB=rollout, POSTGRES_USER=rollout]
+    # TCP keepalives: a run whose admin host vanished (no FIN, no RST) loses its connection after about 90 s, so
+    # dead_runs lists it, instead of the OS's 2 hours
+    command: [postgres, -c, tcp_keepalives_idle=60, -c, tcp_keepalives_interval=10, -c, tcp_keepalives_count=3]
     ports: ["127.0.0.1:5432:5432"]
     # over TCP, as rollout.py connects: the first start's schema runs on a server that listens on a socket only
     healthcheck: {test: pg_isready -q -h 127.0.0.1 -d rollout -U rollout, start_period: 20s, timeout: 30s, interval: 2s}

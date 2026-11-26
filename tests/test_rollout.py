@@ -1,6 +1,7 @@
 """Checks of the rollout's decisions, the parts that decide how far a bad image can reach: python
 tests/test_rollout.py (make test). No BMC is needed: pre-flight and the post-check read the lab BMC as a collect saved
 it, and the update itself is replaced, so what is tested is what the rollout decides, from real Redfish data."""
+import contextlib
 import copy
 import hashlib
 import json
@@ -597,8 +598,8 @@ def test_host_locks():
         event = {"pipeline": a, "host": h1, "stage": "canary", "wave": "canary", "step": "update", "state": "start",
                  "at": "2026-10-14T10:00:00+00:00", "task": {"messages": []}}
         with db.transaction():  # rolled back: a test's events never reach the history
-            rollout.save_event(db, event, {})
-            rollout.save_event(db, {**event, "step": "done", "state": "updated", "detail": "post-check passed"}, {})
+            rollout.save_event({"db": db}, event)
+            rollout.save_event({"db": db}, {**event, "step": "done", "state": "updated", "detail": "post-check passed"})
             assert db.execute("SELECT step, state, detail FROM host_state WHERE pipeline = %s AND host = %s",
                               (a, h1)).fetchall() == [("done", "updated", "post-check passed")]
             assert db.execute("SELECT count(*) FROM events WHERE pipeline = %s", (a,)).fetchone() == (2,)
@@ -611,6 +612,204 @@ def test_host_locks():
                 pass
     finally:
         db.execute("DELETE FROM host_locks WHERE pipeline = ANY(%s)", ([a, b],))
+
+
+# The waves stage, on 25 hosts whose update is replaced (no BMC touched): it refuses to start unless the plan's canary
+# passed its gate; each wave is judged on its own hosts, not diluted by the waves before it (1 of wave 2's 4 is 25 %,
+# though 1 of the 21 tried so far is under 10 %); and once a wave's failures halt its gate whatever its other hosts do,
+# those aren't started, and the report says why
+def test_run_gates():
+    found, policy = lab(), {"allow_downgrade": True, "accept_no_rollback": False, "images": catalog(), "drain": None}
+    result = rollout.check(found, {MODEL: {BMC: TARGET}}, BMC, policy)
+    waves = {"wave 1": [f"w1-{n}" for n in range(20)], "wave 2": [f"w2-{n}" for n in range(4)], "wave 3": ["w3-0"]}
+    servers = [{"host": h, "rack": "r1", "writable": True} for hosts in waves.values() for h in hosts]
+    runs = Path(tempfile.mkdtemp())
+    plan = runs / "pipeline-t" / "plan.json"
+    plan.parent.mkdir()
+    plan.write_text(json.dumps({
+        "component": BMC, "baseline": "-", "images": "-", "allow_downgrade": True, "accept_no_rollback": False,
+        "inputs": {}, "waves": {"canary": ["c1"], **waves}, "servers": {s["host"]: s for s in servers},
+        "rollout": {**rollout.ROLLOUT_DEFAULTS, "file": None, "strict_waves": 1, "failure_rate": 0.1,
+                    "max_parallel": 1, "soak": 0}, "verdicts": {}}))
+    step = {"servers": servers, "reads": [(found, 0.0)] * len(servers), "results": [result] * len(servers),
+            "baselines": {}, "policy": policy, "read_at": "00:00:00 UTC"}
+    ran = []
+
+    def run_host(server, key, baselines, policy, rec):
+        ran.append(server["host"])
+        state = "failed" if server["host"] == "w2-0" else "updated"
+        rec(server["host"], "done", state)
+        return {"host": server["host"], "server": server, "state": state}
+
+    def canary(gate):
+        (runs / "pipeline-t-canary.jsonl").write_text(json.dumps(
+            {"at": "2026-11-25T10:00:00+00:00", "host": "-", "step": "gate", "state": gate, "wave": "canary"}) + "\n")
+    args = SimpleNamespace(plan=str(plan), stage="waves", yes=True, fault=None, reset_timeout=900)
+    with (patch.object(rollout, "RUNS", runs), patch.object(rollout, "load_servers", lambda: servers),
+          patch.object(rollout, "prepare", lambda args: step), patch.object(rollout, "run_host", run_host),
+          patch.object(rollout, "state_db", lambda pipeline: SimpleNamespace(broken=False)),
+          patch.object(rollout, "lock", lambda *a: []), patch.object(rollout, "release", lambda *a: []),
+          patch.object(rollout, "save_event", lambda *a: None), patch.object(rollout, "push_event", lambda *a: None),
+          patch.object(rollout, "push_metrics", lambda *a: None)):
+        for gate in (None, "halted"):  # no canary run, or a canary that halted: the waves stage doesn't start
+            if gate:
+                canary(gate)
+            try:
+                rollout.run(args)
+                raise AssertionError(f"the waves stage ran after a canary that was {gate or 'never run'}")
+            except SystemExit as e:
+                assert "canary" in str(e) and ran == [], (e, ran)
+        canary("passed")
+        rollout.run(args)
+    assert args.exit_code == 1 and ran == waves["wave 1"] + ["w2-0"], ran  # wave 2 halted after its first host
+    record = runs / "pipeline-t-waves.jsonl"
+    gates = [e for e in rollout.events_of([record]) if e["step"] == "gate"]
+    assert [(g["wave"], g["state"], g["failed"], g["tried"]) for g in gates] == [
+        ("wave 1", "passed", 0, 20), ("wave 2", "halted", 1, 1)], gates
+    doc = rollout.pipeline_report(None, rollout.events_of([record]), "pipeline-t", [record])
+    left = [(d["host"], d["state"], d["why"]) for d in doc["waves"][1]["hosts"][1:]]
+    assert all(state == "untouched" and "not started" in why for _, state, why in left), left
+
+
+# The state database drops the run's connection (it restarted, the network dropped): the run goes on, its events
+# wait, and after RETRY_AFTER a new connection, named after the pipeline, adds them in order. Needs the state database
+def test_state_retry():
+    try:
+        db = rollout.state_db()
+    except SystemExit as e:
+        return str(e)
+    lost, p = rollout.state_db("test-lost"), f"test-{os.getpid()}-retry"
+    db.execute("SELECT pg_terminate_backend(%s, 5000)", (lost.info.backend_pid,))
+    event = lambda n: {"pipeline": p, "host": "h1", "stage": "canary", "wave": "canary", "step": "update",
+                       "state": "start", "at": f"2026-11-25T10:00:0{n}+00:00", "n": n}
+    state, named, now = {"db": lost}, [], [0.0]
+    with (db.transaction(), patch.object(rollout, "connect", lambda pipeline: named.append(pipeline) or db),
+          patch.object(rollout, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))):
+        rollout.save_event(state, event(1))  # the connection is gone: kept for later
+        rollout.save_event(state, event(2))  # before RETRY_AFTER: not tried
+        assert named == [] and len(state["pending"]) == 2
+        now[0] += rollout.RETRY_AFTER
+        rollout.save_event(state, event(3))
+        assert named == [p] and state["pending"] == [] and state["db"] is db
+        assert db.execute("SELECT array_agg(event->>'n' ORDER BY id) FROM events WHERE pipeline = %s",
+                          (p,)).fetchone() == (["1", "2", "3"],)
+        raise rollout.psycopg.Rollback  # a test's events never reach the history
+
+
+# Loki or the Pushgateway down: a failed push waits RETRY_AFTER, then pushes again, for the whole run, not just once
+def test_push_retry():
+    tries = []
+
+    def down(*args, **kwargs):
+        tries.append(args[0])
+        raise rollout.requests.ConnectionError("down")
+    record = Path(tempfile.mkdtemp()) / "run.jsonl"
+    record.write_text(json.dumps({"at": "2026-11-25T10:00:00+00:00", "host": "-", "step": "run", "state": "start",
+                                  "waves": {"canary": ["h1"]}, "failure_rate": 0.1}) + "\n")
+    event = {"at": "2026-11-25T10:00:00+00:00", "host": "h1", "step": "done", "state": "updated", "pipeline": "p"}
+    pushes = {"post": lambda state: rollout.push_event(event, state),
+              "put": lambda state: rollout.push_metrics(record, "site/lab/pipeline/p/stage/canary", state)}
+    now = [0.0]
+    with (patch.dict(os.environ, {"LOKI": "http://loki", "PUSHGATEWAY": "http://pushgateway"}),
+          patch.object(rollout, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))):
+        for method, push in pushes.items():
+            state = {}
+            with patch.object(rollout.requests, method, down):
+                push(state)
+                push(state)  # before RETRY_AFTER: not tried
+                assert len(tries) == 1, (method, tries)
+                now[0] += rollout.RETRY_AFTER
+                push(state)
+                assert len(tries) == 2, (method, tries)
+            tries.clear()
+
+
+# A run that died (kill -9, a lost login, its host down) holds its locks with no end recorded and no connection left:
+# dead_runs lists it and the report calls it incomplete, with its hosts in action needed, not running. A live run, or
+# one that ended and left a host for a person, isn't listed. The database part needs the state database
+def test_dead_runs():
+    at = lambda s: f"2026-11-25T10:00:{s}+00:00"
+    events = [{"at": at("00"), "host": "-", "step": "run", "state": "start", "waves": {"canary": ["h1"]},
+               "failure_rate": 0.1},
+              {"at": at("01"), "host": "h1", "step": "update", "state": "start", "method": "push"}]
+    assert rollout.pipeline_report(None, events, "p", [])["result"] == "running"
+    doc = rollout.pipeline_report(None, events, "p", [], alive=False)
+    assert doc["result"] == "incomplete" and [d["host"] for d in doc["action_needed"]] == ["h1"], doc["result"]
+    # make report asks the state database whether the run is alive
+    runs = Path(tempfile.mkdtemp())
+    (runs / "pipeline-d").mkdir()
+    (runs / "pipeline-d" / "plan.json").write_text(json.dumps({"waves": {"canary": ["h1"]}, "verdicts": {}}))
+    (runs / "pipeline-d-canary.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    asked = []
+    with patch.object(rollout, "alive", lambda pipeline: asked.append(pipeline) or False):
+        rollout.report(SimpleNamespace(plan=str(runs / "pipeline-d" / "plan.json"),
+                                       record=[str(runs / "pipeline-d-canary.jsonl")], save=str(runs / "report.json"),
+                                       details=False, host=None))
+    assert asked == ["pipeline-d"] and json.loads((runs / "report.json").read_text())["result"] == "incomplete"
+
+    try:
+        db = rollout.state_db()
+    except SystemExit as e:
+        return str(e)
+    p = f"test-{os.getpid()}-dead"
+    run = rollout.state_db(p)
+    dead = lambda: db.execute("SELECT hosts FROM dead_runs WHERE pipeline = %s", (p,)).fetchall()
+    try:
+        assert rollout.lock(run, p, "canary", [f"{p}-h1"]) == []
+        assert dead() == [] and rollout.alive(p) is True  # its connection is there: still going
+        run.close()
+        for _ in range(50):  # the server sees the connection close within milliseconds
+            if dead():
+                break
+            time.sleep(0.05)
+        assert dead() == [(1,)] and rollout.alive(p) is False
+        with db.transaction():  # its end recorded: the lock is a host left for a person, not a dead run
+            rollout.save_event({"db": db}, {"pipeline": p, "host": "-", "stage": "canary", "wave": None, "step": "run",
+                                            "state": "end", "at": at("02")})
+            assert dead() == []
+            raise rollout.psycopg.Rollback
+    finally:
+        db.execute("DELETE FROM host_locks WHERE pipeline = %s", (p,))
+
+
+# The pipeline dashboard's Result and its list of pipelines read pipeline_results: a stage started and not ended is
+# running while its run's connection is there and incomplete once it's gone (the run died); then cancelled, halted or
+# passed by the events, and a plan that blocked every host halted, as push_blocked saves it. Needs the state database
+def test_pipeline_results():
+    try:
+        db = rollout.state_db()
+    except SystemExit as e:
+        return str(e)
+    p = f"test-{os.getpid()}-results"
+    run = rollout.state_db(p)
+
+    def result(pipeline=p):
+        db.execute("SELECT pg_stat_clear_snapshot()")  # else a transaction reads pg_stat_activity once
+        return db.execute("SELECT result FROM pipeline_results WHERE pipeline = %s", (pipeline,)).fetchone()[0]
+
+    def event(step, state, **detail):
+        rollout.save_event({"db": db}, {"pipeline": p, "host": "-", "stage": "canary", "wave": None, "step": step,
+                                        "state": state, "at": "2026-11-26T10:00:00+00:00", **detail})
+    with db.transaction():  # rolled back: a test's events never reach the history
+        event("run", "start")
+        assert result() == "running"
+        run.close()
+        for _ in range(50):  # the server sees the connection close within milliseconds
+            if result() == "incomplete":
+                break
+            time.sleep(0.05)
+        assert result() == "incomplete"
+        event("gate", "passed", wave="canary")
+        event("run", "end")
+        assert result() == "passed"
+        event("run", "cancelled", wave="wave 1")
+        assert result() == "cancelled"
+        event("gate", "halted", wave="wave 1")
+        assert result() == "halted"
+        with patch.object(rollout, "connect", lambda pipeline: contextlib.nullcontext(db)):
+            rollout.push_blocked(SimpleNamespace(save=f"lab/runs/{p}-plan/plan.json"), 10, "every host is blocked")
+        assert result(f"{p}-plan") == "halted"
+        raise rollout.psycopg.Rollback
 
 
 # make cancel: a pipeline asked to stop starts no wave after the one under way. Its report says CANCELLED and who asked,
@@ -878,7 +1077,8 @@ def test_blocked_plan_to_grafana():
         def raise_for_status(self) -> None:
             pass
     args = type("Args", (), {"save": "lab/runs/pipeline-p/plan.json"})()
-    with (patch.dict(os.environ, {"LOKI": "http://loki", "PUSHGATEWAY": "http://pushgateway"}),
+    # no state database here: test_pipeline_results checks what goes there
+    with (patch.dict(os.environ, {"LOKI": "http://loki", "PUSHGATEWAY": "http://pushgateway", "STATE_DB": ""}),
           patch.object(rollout.requests, "post", lambda url, json, timeout: sent.append(json) or Ok()),
           patch.object(rollout.requests, "put", lambda url, data, timeout: pushed.append((url, data)) or Ok())):
         rollout.push_blocked(args, 10, "every host to update is blocked")

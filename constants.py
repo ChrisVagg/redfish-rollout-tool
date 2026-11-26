@@ -70,13 +70,14 @@ ROLLOUT = SITE / "policy.yaml"  # how firmware rolls out on the site: canary, wa
 #   waves             after the canary: the cumulative % of the other hosts done after each wave; it ends with 100
 #   max_per_rack      hosts of one rack in the same wave, at most (0: no limit); the rest wait for a later wave
 #   strict_waves      the first waves after the canary that, like it, halt on any failure
-#   failure_rate      later waves: halt when more than this share of the hosts tried failed
+#   failure_rate      later waves: halt when more than this share of the wave's hosts tried failed
 #   max_parallel      updates running at once in a wave (0: the whole wave)
 #   soak              seconds to wait after a wave, then re-check its hosts, before the next one (0: none)
 ROLLOUT_DEFAULTS = {"canary_per_model": 1, "waves": [5, 25, 100], "max_per_rack": 1, "strict_waves": 1,
                     "failure_rate": 0.02, "max_parallel": 50, "soak": 1800, "drain": None, "undrain": None}
 SCHEDULER_TIMEOUT = 24 * 3600  # seconds a drain may take to empty a host, or an undrain to finish, before it fails
 TASK_TIMEOUT = 1800  # seconds an update task may run
+RETRY_AFTER = 30  # seconds before Loki, the Pushgateway or the state database is tried again after a failure
 SNAPSHOTS = SITE / "snapshots"  # the latest crawl of each host, read by the views
 PREVIOUS = SNAPSHOTS / "previous"  # the crawl before it, for the diff view
 DMTF = "https://redfish.dmtf.org/schemas/v1/"

@@ -172,7 +172,7 @@ control-down:
 state:
 	@$(CONTROL) exec -T state-postgres psql -U rollout -d rollout -c 'SELECT * FROM host_locks ORDER BY host' \
 	  -c "SELECT DISTINCT ON (host) host, pipeline, stage, wave, step, state, at, left(detail, 80) AS detail \
-	      FROM host_state ORDER BY host, at DESC"
+	      FROM host_state ORDER BY host, at DESC" -c 'SELECT * FROM dead_runs ORDER BY since'
 
 # A person checked the host: its lock goes, whichever pipeline held it
 unlock:

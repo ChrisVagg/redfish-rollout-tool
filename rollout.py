@@ -30,8 +30,9 @@ unless --allow-downgrade, and a component without a rollback path unless --accep
                     the stage holds every one's lock in the state database (STATE_DB): another pipeline's host stops
                     it. Every step is recorded, its intent before it and its result after, in
                     <site>/runs/<pipeline>-<stage>.jsonl and the state database's events. A gate that
-                    fails (a failing canary or strict wave, or failures over failure_rate) exits 1, so the next stage
-                    doesn't run. pipeline.sh runs plan, the canary stage, then the waves stage.
+                    fails (a failing canary or strict wave, or a wave's failures over failure_rate) exits 1, so the
+                    next stage doesn't run, and the waves stage refuses to start until the canary's gate passed.
+                    pipeline.sh runs plan, the canary stage, then the waves stage.
 
   subscribe [--remove]
                     Each host tagged writable gets one EventService subscription, its events posted to the site's
@@ -72,8 +73,9 @@ from rich.text import Text
 
 from constants import (ACTION_ROW, ACTIONS_ROW, BASELINE, CACHE_CA, DOTTED, FAILED_STATES, FAULTS, HOST_ROW,
                        HOST_STATES, HOST_STEP, IMAGE_CACHE, IMAGES, LEFT_OUT_ROW, NETBOX_URL, NEXT_STEP, PLAN_ROW, PREFLIGHT_ROW,
-                       PROPS, REPORT_SCHEMA, RESET_PREFERENCE, ROLLOUT, ROLLOUT_DEFAULTS, ROOT, RUNNING_STATES, RUNS,
-                       SCENARIO, SCHEDULER_TIMEOUT, SITE, SPOOL, STEP_ROW, STYLE, TASK_TIMEOUT, VERSIONS_ROW, WAVE_ROW)
+                       PROPS, REPORT_SCHEMA, RESET_PREFERENCE, RETRY_AFTER, ROLLOUT, ROLLOUT_DEFAULTS, ROOT,
+                       RUNNING_STATES, RUNS, SCENARIO, SCHEDULER_TIMEOUT, SITE, SPOOL, STEP_ROW, STYLE, TASK_TIMEOUT,
+                       VERSIONS_ROW, WAVE_ROW)
 from helpers import (block, first_of, first_real, identity, label, link, norm, obj, of, output_options, reason, sample,
                      show, text, uri_of)
 from poller import (ab_bank, allowable, apply_time, entries, firmware, host_baseline, image_state, load_baseline,
@@ -655,12 +657,21 @@ def push_plan(args, servers, reads, results, planned, rollout) -> None:
         push_checks({**plan, "host": s["host"], "wave": wave_of.get(s["host"])}, r["checks"], sending)
 
 
-# A plan that stops the pipeline, as a stage's end would be: its end to Loki, its blocked hosts and the halt to the
-# Pushgateway, so the pipeline's dashboard lists it and says how it ended though no stage ran. Best effort, like both
+# A plan that stops the pipeline, as a stage's end would be: its end to Loki, its halt and end to the state database
+# (pipeline_results, the dashboard's Result), its blocked hosts and the halt to the Pushgateway, so the pipeline's
+# dashboard lists it and says how it ended though no stage ran. Best effort, like all three
 def push_blocked(args, blocked, detail) -> None:
     pipeline = Path(args.save).parent.name
-    push_event({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "host": "-", "step": "run",
-                "state": "end", "pipeline": pipeline, "stage": "plan", "detail": detail}, {})
+    end = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "host": "-", "step": "run", "state": "end",
+           "pipeline": pipeline, "stage": "plan", "detail": detail}
+    push_event(end, {})
+    if os.environ.get("STATE_DB"):
+        try:
+            with connect(pipeline) as db:
+                for event in ({**end, "step": "gate", "state": "halted", "wave": "plan", "blocked": blocked}, end):
+                    save_event({"db": db}, event)
+        except psycopg.Error as e:
+            log.warning("state: %s", e)
     url = os.environ.get("PUSHGATEWAY")
     if not url:
         return
@@ -713,15 +724,34 @@ def plan(args) -> list:
 
 # ---- State: each host's lock and every event, in the rollout state database (PostgreSQL, STATE_DB) ----
 
+# A connection to the state database, named after the pipeline: how dead_runs tells a run that died from one still
+# going. Raises psycopg.Error
+def connect(pipeline) -> psycopg.Connection:
+    return psycopg.connect(os.environ["STATE_DB"], autocommit=True, connect_timeout=5,
+                           application_name=f"rollout {pipeline}")
+
+
 # The state database: run --yes stops without it, as it can't lock a host
-def state_db() -> psycopg.Connection:
-    url = os.environ.get("STATE_DB")
-    if not url:
+def state_db(pipeline="-") -> psycopg.Connection:
+    if not os.environ.get("STATE_DB"):
         raise SystemExit("run --yes needs the state database for its host locks: STATE_DB, which make sets")
     try:
-        return psycopg.connect(url, autocommit=True, connect_timeout=5)
+        return connect(pipeline)
     except psycopg.Error as e:
         raise SystemExit(f"the state database: {e}. make control-up starts it")
+
+
+# Whether a pipeline's run is still going, by its connection to the state database; None without the database, so
+# the report goes by the record alone
+def alive(pipeline) -> bool | None:
+    if not os.environ.get("STATE_DB"):
+        return None
+    try:
+        with connect("report") as db:
+            return db.execute("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = %s)",
+                              (f"rollout {pipeline}",)).fetchone()[0]
+    except psycopg.Error:
+        return None
 
 
 # Take the locks of a stage's hosts for its pipeline, every one or none: [(host, the pipeline holding it)] when one is
@@ -747,20 +777,32 @@ def release(db, pipeline, hosts, outcomes) -> list[str]:
     return kept
 
 
+_save_lock = threading.Lock()
+
+
 # Add one event of a run to the state database's events, which a host's state is the latest of. Best effort, like the
 # metrics: the locks are taken by then, the record keeps every event, and a run never stops halfway through a flash for
-# its state database
-def save_event(db, event, state) -> None:
-    if state.get("off"):
-        return
-    try:
-        db.execute("INSERT INTO events (at, site, pipeline, stage, wave, host, step, state, event) VALUES "
-                   "(%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
-                   (event["at"], SITE.name, *map(event.get, ("pipeline", "stage", "wave", "host", "step", "state")),
-                    json.dumps(event, default=str)))
-    except psycopg.Error as e:
-        state["off"] = True
-        log.warning("state: %s; no more events saved to the state database this run", e)
+# its state database. One that fails waits with the events after it; RETRY_AFTER later they all go in, in order, on a
+# new connection if the old one broke (the database restarted). state: {"db": the run's connection}
+def save_event(state, event) -> None:
+    with _save_lock:
+        pending = state.setdefault("pending", [])
+        pending.append(event)
+        if time.monotonic() < state.get("retry", 0):
+            return
+        try:
+            if state["db"].broken:
+                state["db"] = connect(event["pipeline"])
+            fields = ("pipeline", "stage", "wave", "host", "step", "state")
+            with state["db"].transaction(), state["db"].cursor() as cur:
+                cur.executemany("INSERT INTO events (at, site, pipeline, stage, wave, host, step, state, event) VALUES "
+                                "(%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
+                                [(e["at"], SITE.name, *map(e.get, fields), json.dumps(e, default=str)) for e in pending])
+            pending.clear()
+        except psycopg.Error as e:
+            state["retry"] = time.monotonic() + RETRY_AFTER
+            log.warning("state: %s; %d events wait for the state database, tried again in %ss", e, len(pending),
+                        RETRY_AFTER)
 
 
 # ---- Run: steps 2 to 6 on each host that passes, wave by wave ----
@@ -1196,8 +1238,20 @@ def soak(done, key, wait, rec, cancelled=lambda: False) -> list[dict]:
     return soured
 
 
+# Why the waves stage may not start, from the record of the pipeline's canary stage: it never ran for real, never
+# reached its gate, or its gate halted; None when the gate passed
+def canary_unpassed(pipeline) -> str | None:
+    path = RUNS / f"{pipeline}-canary.jsonl"
+    if not path.is_file():
+        return f"no record of its run, {path}"
+    gate = next((e for e in reversed(events_of([path])) if e["step"] == "gate" and e.get("wave") == "canary"), None)
+    return None if gate and gate["state"] == "passed" else "its gate halted" if gate else "it never reached its gate"
+
+
 # The gate after a wave: any failure halts the canary, a strict wave, or a wave with a host that failed its soak; a
-# later wave halts when more than failure_rate of the hosts tried so far failed. states: every host so far, every wave
+# later wave halts when more than failure_rate of its hosts tried failed. states: the wave's hosts. Judged on its own,
+# a bad wave isn't diluted by the good ones before it; and as each wave before it passed, the stage's share stays
+# under failure_rate too
 def gate(wave, states, soured, rollout) -> dict:
     strict = wave == "canary" or wave in {f"wave {n}" for n in range(1, rollout["strict_waves"] + 1)}
     tried = [s for s in states if s not in ("skipped", "blocked")]
@@ -1252,7 +1306,11 @@ def run(args) -> list:
     if refused:
         raise SystemExit(f"not tagged writable in NetBox: {', '.join(refused)}. Only hosts tagged writable are "
                          "updated; production stays read-only.")
-    pipeline, db = Path(args.plan).parent.name, state_db()
+    pipeline = Path(args.plan).parent.name
+    if args.stage == "waves" and saved["waves"].get("canary") and (why := canary_unpassed(pipeline)):
+        raise SystemExit(f"the canary hasn't passed: {why}. The waves start only once the plan's canary passed its "
+                         "gate: run --stage canary first")
+    db = state_db(pipeline)
     if held := lock(db, pipeline, args.stage, args.hosts):
         raise SystemExit(f"locked: {', '.join(f'{h} by {p}' for h, p in held)}. One pipeline at a time touches a host: "
                          "wait for it to end, or make unlock HOST=... once a person checked the host")
@@ -1263,7 +1321,7 @@ def run(args) -> list:
     # and how many hosts the whole plan has, which a canary that halts never reaches
     planned_stage = {**saved, "waves": stage, "planned": sum(map(len, saved["waves"].values()))}
 
-    wave_of, sending, saving = {h: name for name, hosts in planned for h in (s["host"] for s in hosts)}, {}, {}
+    wave_of, sending, saving = {h: name for name, hosts in planned for h in (s["host"] for s in hosts)}, {}, {"db": db}
 
     # lambda *event, **detail: record one event, send it to Loki and the state database, then push the run's metrics as
     # they stand
@@ -1272,7 +1330,7 @@ def run(args) -> list:
         sent = {**e, "pipeline": pipeline, "stage": args.stage, "wave": e.get("wave") or wave_of.get(e["host"]),
                 **({"next": NEXT_STEP.get(e["state"])} if e["step"] == "done" else {})}
         push_event(sent, sending)
-        save_event(db, sent, saving)
+        save_event(saving, sent)
         if e["step"] == "pre-flight":
             push_checks(sent, e.get("checks"), sending)
         push_metrics(path, group, pushing, planned_stage)
@@ -1282,7 +1340,7 @@ def run(args) -> list:
         apply_time=", ".join(sorted({apply_time(found) for _, found, _ in go})) or None,
         faults=policy["faults"], actor=actor())
     last = list(saved["waves"])[-1]
-    outcomes, halted = [], None
+    outcomes, halted, ending = [], None, threading.Lock()
     cancel = Path(args.plan).parent / "cancel"  # make cancel: a person asked this pipeline to stop
     for name, hosts in planned:
         if cancel.is_file():
@@ -1290,14 +1348,27 @@ def run(args) -> list:
             rec("-", "run", "cancelled", wave=name, detail=halted)
             args.exit_code = 1
             break
+        stop, ended = threading.Event(), []
+
+        # A server of the wave -> its outcome, or None when it isn't started: the wave's gate halts already, even with
+        # every host still running or waiting counted as passed. A host already started finishes, never cut mid-flash
+        def one(s) -> dict | None:
+            if stop.is_set():
+                return None
+            o = run_host(s, args.component, baselines, policy, rec)
+            with ending:
+                ended.append(o["state"])
+                if gate(name, ended + ["updated"] * (len(hosts) - len(ended)), 0, rollout)["halted"]:
+                    stop.set()
+            return o
         with ThreadPoolExecutor(min(len(hosts), rollout["max_parallel"] or len(hosts))) as pool:
-            # lambda s: a server of the wave -> its outcome; the wave's hosts run side by side, max_parallel at once
-            done = list(pool.map(lambda s: run_host(s, args.component, baselines, policy, rec), hosts))
+            # the wave's hosts side by side, max_parallel at once
+            done = [o for o in pool.map(one, hosts) if o]
         soured = []
         if rollout["soak"] and name != last and not any(o["state"] in FAILED_STATES for o in done):
             soured = soak(done, args.component, rollout["soak"], rec, cancel.is_file)
         outcomes += [(name, o) for o in done]
-        g = gate(name, [o["state"] for _, o in outcomes], len(soured), rollout)
+        g = gate(name, [o["state"] for o in done], len(soured), rollout)
         rec("-", "gate", "halted" if g["halted"] else "passed", wave=name, failed=g["failed"], tried=g["tried"],
             limit=rollout["failure_rate"], strict=g["strict"], soak_failed=len(soured))
         if g["halted"]:
@@ -1305,10 +1376,13 @@ def run(args) -> list:
             args.exit_code = 1
             break
     try:
-        kept = release(db, pipeline, args.hosts, [o for _, o in outcomes])
+        if saving["db"].broken:  # the database restarted during the run
+            saving["db"] = connect(pipeline)
+        kept = release(saving["db"], pipeline, args.hosts, [o for _, o in outcomes])
     except psycopg.Error as e:
         kept = sorted(args.hosts)
         log.warning("state: %s; the stage's locks stay until make unlock", e)
+    saving["retry"] = 0  # the run's last event: the events still waiting go with it, or not at all
     rec("-", "run", "end", detail=halted or "every wave done", locked=kept)
     return [*plan_view, *render(pipeline_report(None, events_of([path]), path.stem, [path])), Text(f"Record: {path}")]
 
@@ -1368,10 +1442,11 @@ _push_lock = threading.Lock()
 
 # Send one event of a run to Loki, if LOKI is set: the record's line with its pipeline, stage and wave, best effort like
 # the metrics. Its labels are only job and site: every other field is in the line, which LogQL's json reads, so Loki
-# keeps one stream per site however many pipelines and hosts there are
+# keeps one stream per site however many pipelines and hosts there are. After a failure, Loki is tried again
+# RETRY_AFTER later. ponytail: the events in between aren't sent again, the record and the state database keep them
 def push_event(event, state) -> None:
     url = os.environ.get("LOKI")
-    if not url or state.get("off"):
+    if not url or time.monotonic() < state.get("retry", 0):
         return
     try:
         # its level, which Grafana colours a line by: what failed, what was rolled back or skipped, the rest
@@ -1381,15 +1456,16 @@ def push_event(event, state) -> None:
                   "values": [[str(time.time_ns()), json.dumps({**event, "level": level}, default=str)]]}
         requests.post(f"{url.rstrip('/')}/loki/api/v1/push", json={"streams": [stream]}, timeout=2).raise_for_status()
     except Exception as e:
-        state["off"] = True
-        log.warning("events: %s; no more sent to Loki this run", reason(str(e)))
+        state["retry"] = time.monotonic() + RETRY_AFTER
+        log.warning("events: %s; none sent to Loki for %ss", reason(str(e)), RETRY_AFTER)
 
 
 # Push a run's metrics to the Pushgateway, if PUSHGATEWAY is set: best effort, a rollout never waits on its monitoring.
-# Each push replaces the run's group (pipeline, stage) with the report as the record stands now
+# Each push replaces the run's group (pipeline, stage) with the report as the record stands now, so after a failure
+# the next push, RETRY_AFTER later, loses nothing
 def push_metrics(path, group, state, plan=None) -> None:
     url = os.environ.get("PUSHGATEWAY")
-    if not url or state.get("off"):
+    if not url or time.monotonic() < state.get("retry", 0):
         return
     with _push_lock:
         try:
@@ -1398,9 +1474,9 @@ def push_metrics(path, group, state, plan=None) -> None:
             if plan and plan.get("planned"):
                 body += sample("rollout_planned_hosts", plan["planned"]) + "\n"
             requests.put(f"{url.rstrip('/')}/metrics/job/rollout/{group}", data=body, timeout=2).raise_for_status()
-        except Exception as e: 
-            state["off"] = True
-            log.warning("metrics: %s; no more pushes this run", reason(str(e)))
+        except Exception as e:
+            state["retry"] = time.monotonic() + RETRY_AFTER
+            log.warning("metrics: %s; none pushed for %ss", reason(str(e)), RETRY_AFTER)
 
 
 # ---- Report: one document per pipeline, from its plan and its run records; the views for people are drawn from it --
@@ -1486,13 +1562,16 @@ def gate_rule(gate) -> str:
 
 # The report of a pipeline, or of one run without a plan: how it ended and why, every host by wave with its gate, the
 # hosts the plan left out, totals, the fleet's versions before and after, and what needs a person
-def pipeline_report(plan, events, name, records) -> dict:
+def pipeline_report(plan, events, name, records, alive=None) -> dict:
+    """alive: False when the state database says the run's process is gone (alive()), so a run without an end died:
+    incomplete, not running."""
     runs = [e for e in events if e["host"] == "-"]
     starts = [e for e in runs if e["step"] == "run" and e["state"] == "start"]
     gates = {e["wave"]: e for e in runs if e["step"] == "gate"}
     cancel = next((e for e in runs if e["step"] == "run" and e["state"] == "cancelled"), None)
     first = starts[0] if starts else {}
-    live = len(starts) > sum(e["step"] == "run" and e["state"] == "end" for e in runs)  # a run started, not ended
+    # a run started, not ended, and its process still there
+    live = alive is not False and len(starts) > sum(e["step"] == "run" and e["state"] == "end" for e in runs)
     waves = plan["waves"] if plan else {w: hosts for s in starts for w, hosts in s["waves"].items()}
     seen = (plan or {}).get("verdicts", {})
     by_host = {}
@@ -1505,7 +1584,9 @@ def pipeline_report(plan, events, name, records) -> dict:
         for d in docs:
             if d["state"] == "untouched":
                 d["why"] = (f"halted after {halted}: its wave never started" if halted else
-                            "cancelled: its wave never started" if cancelled else "its wave hasn't run yet")
+                            "cancelled: its wave never started" if cancelled else
+                            "not started: its wave's failures had halted the gate already"
+                            if gate and gate["state"] == "halted" else "its wave hasn't run yet")
         wave_docs.append({"name": wave, "totals": dict(Counter(d["state"] for d in docs)), "hosts": docs,
                           "gate": {k: gate.get(k) for k in ("failed", "tried", "limit", "strict", "soak_failed")}
                           | {"result": gate["state"]}
@@ -1708,7 +1789,8 @@ def report(args) -> list:
     missing = [str(p) for p in [*records, *([plan] if plan else [])] if not p.is_file()]
     if missing or not plan:
         raise SystemExit(f"nothing to report: {', '.join(missing) or 'no pipeline in ' + str(RUNS)}")
-    doc = pipeline_report(json.loads(plan.read_text()), events_of(records), plan.parent.name, records)
+    doc = pipeline_report(json.loads(plan.read_text()), events_of(records), plan.parent.name, records,
+                          alive(plan.parent.name))
     if args.save:
         Path(args.save).write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
     return render(doc, details=args.details, host=args.host)

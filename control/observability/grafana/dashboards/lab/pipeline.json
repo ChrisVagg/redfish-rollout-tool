@@ -294,20 +294,20 @@
    "type": "stat",
    "title": "Result",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "(max(last_over_time(rollout_gate_halted{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) * 2 or vector(0)) + (max(last_over_time(rollout_running{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) or vector(0)) + (max(last_over_time(rollout_cancelled{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) * 4 or vector(0))",
-     "legendFormat": "",
      "refId": "A",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT upper(result) AS result FROM pipeline_results\nWHERE site = '$site' AND pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
@@ -316,40 +316,30 @@
       {
        "type": "value",
        "options": {
-        "0": {
-         "text": "PASSED",
+        "PASSED": {
          "color": "#00c9a7",
          "index": 0
         },
-        "1": {
-         "text": "RUNNING",
+        "RUNNING": {
          "color": "#3ee6c4",
          "index": 1
         },
-        "2": {
-         "text": "HALTED",
+        "HALTED": {
          "color": "#bb626d",
          "index": 2
         },
-        "3": {
-         "text": "HALTED",
-         "color": "#bb626d",
+        "CANCELLED": {
+         "color": "#d6a45a",
          "index": 3
         },
-        "4": {
-         "text": "CANCELLED",
+        "INCOMPLETE": {
          "color": "#d6a45a",
          "index": 4
-        },
-        "5": {
-         "text": "CANCELLED",
-         "color": "#d6a45a",
-         "index": 5
         }
        }
       }
      ],
-     "noValue": "0",
+     "noValue": "-",
      "color": {
       "mode": "thresholds"
      },
@@ -370,7 +360,8 @@
      "calcs": [
       "lastNotNull"
      ],
-     "values": false
+     "values": false,
+     "fields": "/^result$/"
     },
     "textMode": "value",
     "colorMode": "background",
@@ -391,7 +382,8 @@
      "title": "Follow live: refresh every 30 s",
      "url": "/d/lab-pipeline?${pipeline:queryparam}&from=now-30m&to=now&refresh=30s"
     }
-   ]
+   ],
+   "description": "From the state database's pipeline_results: how the pipeline's events say it ended, and for a stage started and not ended, whether its run's connection is still there. INCOMPLETE: it isn't, so the run died (kill -9, a lost login, its admin host down); its hosts keep their locks, see Locks below. The Pushgateway can't tell: it keeps a dead run's last push, running"
   },
   {
    "transparent": true,
@@ -2853,7 +2845,7 @@
   },
   {
    "type": "table",
-   "title": "Locks: which pipeline holds which host, and since when",
+   "title": "Locks: which pipeline holds which host, since when, and whether its run died",
    "datasource": {
     "type": "grafana-postgresql-datasource",
     "uid": "state"
@@ -2868,7 +2860,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT l.host, l.pipeline, l.stage, s.step, s.state, l.since, extract(epoch FROM now() - l.since) AS held\nFROM host_locks l LEFT JOIN host_state s ON s.pipeline = l.pipeline AND s.host = l.host\nWHERE l.site = '$site'\nORDER BY l.since"
+     "rawSql": "SELECT l.host, l.pipeline, l.stage, CASE WHEN d.pipeline IS NOT NULL THEN 'died' END AS run, s.step, s.state,\n  l.since, extract(epoch FROM now() - l.since) AS held\nFROM host_locks l LEFT JOIN host_state s ON s.pipeline = l.pipeline AND s.host = l.host\n  LEFT JOIN dead_runs d ON d.pipeline = l.pipeline AND d.stage = l.stage\nWHERE l.site = '$site'\nORDER BY l.since"
     }
    ],
    "fieldConfig": {
@@ -2930,6 +2922,38 @@
         "value": "s"
        }
       ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "run"
+      },
+      "properties": [
+       {
+        "id": "description",
+        "value": "died: the run holds the lock, recorded no end, and its connection to the state database is gone (kill -9, a lost login, its admin host down). Check the host, then make unlock"
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "died": {
+            "color": "#bb626d",
+            "index": 0
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       }
+      ]
      }
     ]
    },
@@ -2972,19 +2996,16 @@
     "label": "Pipeline",
     "type": "query",
     "datasource": {
-     "type": "prometheus",
-     "uid": "prometheus"
+     "type": "grafana-postgresql-datasource",
+     "uid": "state"
     },
     "hide": 0,
     "refresh": 2,
-    "query": {
-     "query": "query_result(label_replace(max by (pipeline) (last_over_time(rollout_running{site=\"$site\"}[$__range])) > 0, \"name\", \"$1 · running\", \"pipeline\", \"(.+)\") or on (pipeline) label_replace(max by (pipeline) (last_over_time(rollout_gate_halted{site=\"$site\"}[$__range])) > 0, \"name\", \"$1 · halted\", \"pipeline\", \"(.+)\") or on (pipeline) label_replace(max by (pipeline) (last_over_time(rollout_cancelled{site=\"$site\"}[$__range])) > 0, \"name\", \"$1 · cancelled\", \"pipeline\", \"(.+)\") or on (pipeline) label_replace(max by (pipeline) (last_over_time(rollout_hosts{site=\"$site\"}[$__range])), \"name\", \"$1 · passed\", \"pipeline\", \"(.+)\"))",
-     "refId": "pipeline"
-    },
-    "regex": "/name=\"(?<text>[^\"]+)\".*pipeline=\"(?<value>[^\"]+)\"/",
-    "sort": 2,
+    "query": "SELECT pipeline || ' · ' || result AS __text, pipeline AS __value FROM pipeline_results\nWHERE site = '$site' ORDER BY pipeline DESC",
+    "sort": 0,
     "multi": false,
-    "includeAll": false
+    "includeAll": false,
+    "definition": "SELECT pipeline || ' · ' || result AS __text, pipeline AS __value FROM pipeline_results\nWHERE site = '$site' ORDER BY pipeline DESC"
    },
    {
     "name": "host",

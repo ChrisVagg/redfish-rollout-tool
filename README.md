@@ -26,7 +26,7 @@ tagged `writable` in NetBox. A production host is tagged only for its change win
 | Concern | How it is handled |
 |---|---|
 | Blast radius | a canary per hardware model, then waves that grow (prod: 5 %, 25 %, 100 %), spread across racks (`max_per_rack`) |
-| Gates | the canary and the first wave halt on any failure; later waves halt over `failure_rate` (prod: 2 %); a soak re-runs the post-check before the next wave |
+| Gates | the canary and the first wave halt on any failure; a later wave halts when more than `failure_rate` of its own hosts fail (prod: 2 %), and starts no more hosts once it can't pass; the waves start only after the canary passed; a soak re-runs the post-check before the next wave |
 | Post-update health | the target version runs, System and Manager health is no worse than before, no new failed Task or Job |
 | Rollback | reinstall the version that ran before, reset, verify again; a host that can't be recovered stays drained and locked as `needs_attention` |
 | Image integrity | signatures checked against a pinned key in a sandbox with no network, at ingest; sha256 checked against the catalog by the agent before every push |
@@ -34,7 +34,7 @@ tagged `writable` in NetBox. A production host is tagged only for its change win
 | Concurrency | one PostgreSQL lock per host, taken all-or-nothing per stage; locks never expire, a person releases them |
 | Audit | a run record per stage, written before and after every step; an append-only events table; `report.json` with who planned, approved and ran it |
 | Observability | an exporter per site → Prometheus; rollout events, BMC `LogService` entries and, on the lab, the BMCs' pushed events (`EventService` → Vector) → Loki; Grafana per site |
-| Tests | 33 unit tests on recorded Redfish data, 48 mutation cases, 6 fault-injection scenarios on the lab |
+| Tests | 40 unit tests on recorded Redfish data, 65 mutation cases, 6 fault-injection scenarios on the lab |
 
 ## Quick start
 
@@ -91,7 +91,7 @@ to avoid CPU starvation with healthchecks per BMC.
 | Prometheus | the exporter, through the site's agent | every reading and threshold, health, firmware versions, links, BMCs answering | 30 days |
 | Pushgateway → Prometheus | `rollout.py run`, after every event | hosts per wave and state, versions, step durations, post-check results, gates | until restart; 30 days in Prometheus |
 | Loki | `rollout.py`; the exporter; Vector | every rollout event, with its detail; each BMC's `LogService` entries; the lab BMCs' pushed events | 30 days |
-| PostgreSQL | `rollout.py run --yes` | `host_locks`; `events`, append-only; `host_state`, each host's latest state | until deleted |
+| PostgreSQL | `rollout.py run --yes`; a plan that blocks every host | `host_locks`; `events`, append-only; the views `host_state` (each host's latest state), `pipeline_results` (how each pipeline ended, or that it runs) and `dead_runs` | until deleted |
 | `<site>/runs/` | `rollout.py` | `plan.json`, the run records (`.jsonl`), `report.json` and `report.html` | local files |
 
 The Pushgateway is a lab shortcut: `rollout.py run` is a short-lived command. In production the rollout runs as
@@ -128,7 +128,7 @@ reads stay too, for what a lost delivery misses. Detail: [BMC events, pushed](#o
 1. **plan**: read every BMC live, pre-flight it, place the hosts that pass in waves by the site's policy file `policy.yaml`. 
 `plan.json` records the sha256 of the baseline, catalog and policy, each host's NetBox entry, each BMC's identity (model, service UUID, serial), who planned it (`ROLLOUT_ACTOR`) and the git commit each catalog file was approved in.
 2. **canary**: one host per hardware model, hosts tagged `canary`.
-3. **waves**: growing waves, a gate after each, a soak ( wait time ) between them.
+3. **waves**: growing waves, a gate after each, a soak ( wait time ) between them. The stage refuses to start until the canary's record shows its gate passed, run by `pipeline.sh` or by hand.
 4. **report**: terminal, HTML and `report.json`, from the plan and the run records.
 
 ### Per-host steps
@@ -174,14 +174,17 @@ it. An option overrides one value for one plan; the plan and the report record w
 | `waves` | 33, 100 | 5, 25, 100 | cumulative % of the other hosts done after each wave |
 | `max_per_rack` | 2 | 1 | hosts of one rack in a wave. At 1, 1,000 hosts in 100 racks take 11 waves |
 | `strict_waves` | 1 | 1 | the first waves after the canary that halt on any failure |
-| `failure_rate` | 10 % | 2 % | later waves halt above this share of the hosts tried; exactly the limit passes |
+| `failure_rate` | 10 % | 2 % | a later wave halts above this share of its own hosts tried; exactly the limit passes |
 | `max_parallel` | 10 | 50 | updates at once in a wave |
 | `soak` | 60 s | 30 min | after each wave but the last: wait, post-check its hosts again; a failure is `needs_attention` and halts |
 | `drain`, `undrain` | none | a person confirms | scheduler commands, run only for a reset that restarts the host |
 
-The lab's ten BMCs give: canary bmc1, wave 1 of 3 (one per rack), wave 2 of 6. The failure rate counts the hosts
-tried in that stage: skipped and blocked hosts are left out, and the canary is its own stage. So a passed gate doesn't
-prove every planned host updated; the report's `left_out` lists the rest.
+The lab's ten BMCs give: canary bmc1, wave 1 of 3 (one per rack), wave 2 of 6. The failure rate counts each wave's
+own hosts tried, so a bad wave late in a large rollout isn't hidden by the good waves before it (99 failed of 120 in
+the last wave of 5,000 hosts passed a stage-wide 2 %); skipped and blocked hosts are left out. A wave starts no more
+hosts once its failures halt the gate even if every host still running or waiting passes; those started finish, and
+the rest are reported `untouched`, not started. So a passed gate doesn't prove every planned host updated; the
+report's `left_out` lists the rest.
 
 ### Locks, cancel, audit
 
@@ -189,8 +192,14 @@ prove every planned host updated; the report's `left_out` lists the rest.
   the stage. Without the state database, `run --yes` doesn't start.
 - At the stage's end the locks go back, except a `needs_attention` host's. A crash or Ctrl-C keeps all of them: a host
   may be mid-flash. Locks never expire; `make state` shows them, `make unlock HOST=...` releases one.
+- A run that died (kill -9, a lost login, its admin host down) is told from one still going by its connection, named
+  `rollout <pipeline>`: the `dead_runs` view lists a run holding locks with no end recorded and no connection left.
+  `make state` and the pipeline dashboard's Locks panel show it, and its report says INCOMPLETE, its hosts in action
+  needed, not running. The server's TCP keepalives notice a vanished admin host in about 90 s.
 - `make cancel` stops cleanly: the wave running finishes, no wave starts after it, the locks go back, and the report says CANCELLED and who asked.
-- Every event goes into `events` too. The rollout's account may insert rows, never change or delete one.
+- Every event goes into `events` too. The rollout's account may insert rows, never change or delete one. While the
+  database is down the events wait, and 30 s later they go in, in order, on a new connection: a restart doesn't end
+  the history, or the stage's release of its locks.
 - Nothing resumes a stopped run: it is planned again, and pre-flight skips the hosts already on the target.
 
 Two pipelines after one host, on the lab: B, started 3 s after A with the same plan, reached its canary while A held
@@ -255,9 +264,9 @@ the fleet is on two builds, and the report says which host runs which.
 
 | Layer | Command | What it proves |
 |---|---|---|
-| Unit | `make test`: 33 tests, about a second, no BMC | the decisions that stop a bad image, on a real lab BMC's Redfish data ([testdata](tests/testdata/openbmc-gb200.json)) with one fact changed per case. `make update` runs it first |
+| Unit | `make test`: 40 tests, about a second, no BMC | the decisions that stop a bad image, on a real lab BMC's Redfish data ([testdata](tests/testdata/openbmc-gb200.json)) with one fact changed per case. `make update` runs it first |
 | Catalog sync | `make catalog-test`: NetBox itself, needs `make control-up` | the [catalog's sync](#the-firmware-catalog-in-netbox) from a throwaway git repository through a real data source sync; each field against git, the mapping, a moved approval, a removed image, a bad commit. Rolled back, so NetBox keeps nothing |
-| Mutation | `make mutations`: 48 cases | each safety rule broken the way a careless edit would; the test that guards it must fail. 48 of 48 do |
+| Mutation | `make mutations`: 65 cases | each safety rule broken the way a careless edit would; the test that guards it must fail. 65 of 65 do |
 | Fault injection | `make fault SCENARIO=…` | the real pipeline on the lab's BMCs, past the network boundary the unit tests stop at |
 
 | What [tests/test_rollout.py](tests/test_rollout.py) covers | Cases |
@@ -265,15 +274,15 @@ the fleet is on two builds, and the report says which host runs which.
 | Pre-flight | go, skip and block as listed above, each on its own |
 | Post-check | target running; health no worse; a manager gone fails; a new failed task fails; `Completed` with the old firmware fails |
 | One host | failure before the reset: nothing to roll back; after it: the version before is reinstalled, not the target; failed or impossible rollback, failed drain or undrain: `needs_attention`; a different BMC than planned is blocked |
-| Gates | strict waves halt on any failure; later waves over `failure_rate`, exactly the limit passes; a soak failure halts |
+| Gates | strict waves halt on any failure; a later wave over `failure_rate` of its own hosts, exactly the limit passes; a soak failure halts; a wave that can't pass starts no more hosts; no waves before a passed canary |
 | Change control | a changed or missing input file stops the run; `run --yes` refuses a host not tagged `writable` before any lock |
-| Locks, events | all or none; a `needs_attention` host keeps its lock; the rollout's account can't change or delete an event |
+| Locks, events | all or none; a `needs_attention` host keeps its lock; the rollout's account can't change or delete an event; events wait for a database that dropped the connection; a dead run is listed and reported incomplete; each pipeline's result for the dashboard, a blocked plan halted |
 | Inventory | NetBox paging; `writable` only from a tag; a device without an HTTPS address or a properly named account is skipped |
 | Ingest | packages unsigned, re-signed, tampered with, for another machine or holding a link are refused, and with them the batch |
 | BMC events | a writable host subscribed once, to `/events/<host>` with the receiver's credentials; kept on the next run, deleted with `--remove`; an untagged host never touched |
 | Image cache, attestation, logs | a bad cached copy is deleted; SPDM only when it covers the part; log reads survive Loki down, clock skew, a cleared log, a restart |
 
-The mutations are 48 careless edits: a downgrade let through, versions compared as text, a sha256 mismatch ignored,
+The mutations are 65 careless edits: a downgrade let through, versions compared as text, a sha256 mismatch ignored,
 the rollback installing the target, the gate halting at exactly `failure_rate`, a held lock let through, `writable`
 taken from a config context, a secret sent as a BMC login, a log line lost while Loki is down… The first run found a
 real gap: the strict-wave case had enough failures to halt anyway, so it passed with wave 1 not strict. The gate and
@@ -488,7 +497,7 @@ has no log in the standard: tasks are read by pre-flight and the post-check, and
 
 **Rollout events** are written to the local run record first, then pushed to Loki labelled only `job` and `site`; the
 pipeline, host and step are JSON fields, so the stream count stays flat. Delivery is best effort: after a failed push,
-the sender stops forwarding for that run and the local record stays complete.
+Loki and the Pushgateway are tried again 30 s later, and the local record stays complete.
 
 **BMC events, pushed (the lab).** `make subscribe`, which `make lab-up` runs, gives each BMC tagged `writable` one
 `EventService` subscription: its `Destination` the lab site's receiver at `/events/<the BMC>`, the receiver's
@@ -590,7 +599,9 @@ each step the rollout took on it; the BMC's CPU; and the BMC and its Redfish ser
 One rollout as an operations page: the run, the verdict, the counts, the plan with each host's pre-flight and wave,
 the gate after each wave, every host's numbered steps (1 pre-flight to 6 undrain, then the soak), the decision log,
 timelines, every error, and the host locks from the state database. **Gate markers** at the top draws each gate's
-decision on the timelines.
+decision on the timelines. The Result and the list of pipelines come from the state database's `pipeline_results`, not
+the Pushgateway: a run that died leaves its last push there, running, while the database sees its connection gone and
+says INCOMPLETE.
 
 **Every gate passed**: the canary, then waves of 3 and 6
 
