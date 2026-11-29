@@ -2,7 +2,7 @@ services:
   # Read metrics using Redfish standard and expose metrics from prometheus agent.
   exporter:
     build: {context: .., dockerfile: site/Dockerfile}
-    image: redfish/exporter
+    image: redfish/site
     restart: unless-stopped
     network_mode: host  # the BMCs are on the host's addresses
     # --log-state: where each BMC's log reads are, kept across restarts in the log-state volume
@@ -14,6 +14,25 @@ services:
     # the repo read-only; the DMTF schemas cache shared with it
     volumes: ["..:/app:ro", "../schemas:/app/schemas", "log-state:/state"]
   
+  # The rollout worker, the site's agent for firmware updates: it runs the site's pipelines, Temporal workflows
+  # (workflow.py), and each host's steps; the only one that writes to the site's BMCs. It connects out only, to Temporal,
+  # the state database, NetBox, Loki and the site's image cache. On docker stop the hosts under way finish first, for up
+  # to an hour; a host cut after that ends needs_attention. The lab only: production is read-only
+  rollout-worker:
+    image: redfish/site
+    profiles: [rollout]
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: [python, pipeline.py, worker]
+    stop_grace_period: 1h
+    # from make: its own NetBox token, the rollout's; the state database's rollout account; Loki and the image cache. A
+    # site's BMC accounts from <site>/.env
+    environment: [SITE, LAB_USERNAME, LAB_PASSWORD, "NETBOX_TOKEN=${ROLLOUT_NETBOX_TOKEN:?}", STATE_DB, LOKI, IMAGE_CACHE,
+                  TEMPORAL, "WORKER_METRICS=127.0.0.1:${WORKER_PORT:?}"]
+    env_file: [{path: "../${SITE:?}/.env", required: false}]
+    # the repo read-only; the copies of the images it fetched from the image cache
+    volumes: ["..:/app:ro", "../${SITE}/spool:/app/${SITE}/spool"]
+
   # Prometheus site agent, which pulls data from the exporter and push them to the control plane prometheus instance.
   prometheus-site-agent:
     image: prom/prometheus:v3.15.0

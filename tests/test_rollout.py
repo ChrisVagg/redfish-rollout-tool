@@ -1,15 +1,19 @@
 """Checks of the rollout's decisions, the parts that decide how far a bad image can reach: python
 tests/test_rollout.py (make test). No BMC is needed: pre-flight and the post-check read the lab BMC as a collect saved
-it, and the update itself is replaced, so what is tested is what the rollout decides, from real Redfish data."""
+it, and the update itself is replaced, so what is tested is what the rollout decides, from real Redfish data. The
+pipeline's workflow runs in Temporal's test server, which skips its timers, its activities replaced."""
+import asyncio
 import contextlib
 import copy
 import hashlib
 import json
+import logging
 import os
 import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,8 +21,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent  # the repository, where the tools under test are
 sys.path.insert(0, str(ROOT))
 
+import pipeline
 import poller
 import rollout
+import workflow
 from rollout import waves
 
 
@@ -527,31 +533,24 @@ def test_frozen_plan():
     assert (state, installed) == ("blocked", [])
 
 
-# The run side of "only a tag makes a host writable": run --yes refuses a planned host that NetBox doesn't tag
-# writable, before the state database, any lock or any update
+# The run side of "only a tag makes a host writable": a stage refuses to start with a planned host that NetBox doesn't
+# tag writable, before the state database, any lock or any update
 def test_run_writable():
-    server, found = {"host": "127.0.0.1:2441", "rack": "r1"}, lab()  # NetBox's entry, without the tag
-    policy = {"allow_downgrade": True, "accept_no_rollback": False, "images": catalog(), "drain": None}
-    result = rollout.check(found, {MODEL: {BMC: TARGET}}, BMC, policy)
-    plan = Path(tempfile.mkdtemp()) / "plan.json"
-    plan.write_text(json.dumps({
-        "component": BMC, "baseline": "-", "images": "-", "allow_downgrade": True, "accept_no_rollback": False,
-        "inputs": {}, "waves": {"canary": [server["host"]]}, "servers": {server["host"]: server},
-        "rollout": {**rollout.ROLLOUT_DEFAULTS, "file": None},
-        "verdicts": {server["host"]: {"identity": result.get("identity")}}}))
-    step = {"servers": [server], "reads": [(found, 0.0)], "results": [result], "baselines": {}, "policy": policy,
-            "read_at": "00:00:00 UTC"}
+    server = {"host": "127.0.0.1:2441", "rack": "r1"}  # NetBox's entry, without the tag
+    plan = {"component": BMC, "inputs": {}, "waves": {"canary": [server["host"]]}, "servers": {server["host"]: server},
+            "rollout": {**rollout.ROLLOUT_DEFAULTS, "file": None}, "verdicts": {server["host"]: {"target": TARGET}}}
 
     def reached():
-        raise AssertionError("run --yes reached the state database: the untagged host would be locked and updated")
-    with (patch.object(rollout, "load_servers", lambda: [server]), patch.object(rollout, "prepare", lambda args: step),
-          patch.object(rollout, "state_db", reached)):
+        raise AssertionError("the stage reached the state database: the untagged host would be locked and updated")
+    with (patch.object(pipeline, "context", lambda p: {"plan": plan}), patch.object(rollout, "load_servers",
+                                                                                     lambda: [server]),
+          patch.object(rollout, "connect", reached)):
         try:
-            rollout.run(SimpleNamespace(plan=str(plan), stage="canary", yes=True, fault=None, reset_timeout=900))
-        except SystemExit as e:
-            assert "not tagged writable in NetBox: 127.0.0.1:2441" in str(e), e
+            pipeline.begin_stage("pipeline-t", "canary", {"faults": [], "actor": "t"})
+        except pipeline.ApplicationError as e:
+            assert "not tagged writable in NetBox: 127.0.0.1:2441" in str(e) and e.non_retryable, e
         else:
-            raise AssertionError("run --yes went on with a host NetBox doesn't tag writable")
+            raise AssertionError("the stage started with a host NetBox doesn't tag writable")
 
 
 # The gate after each wave, the lab's policy: the canary and wave 1 strict, later waves halt over 10% failed.
@@ -614,61 +613,138 @@ def test_host_locks():
         db.execute("DELETE FROM host_locks WHERE pipeline = ANY(%s)", ([a, b],))
 
 
-# The waves stage, on 25 hosts whose update is replaced (no BMC touched): it refuses to start unless the plan's canary
-# passed its gate; each wave is judged on its own hosts, not diluted by the waves before it (1 of wave 2's 4 is 25 %,
-# though 1 of the 21 tried so far is under 10 %); and once a wave's failures halt its gate whatever its other hosts do,
-# those aren't started, and the report says why
+# The pipeline's workflow (workflow.Rollout) in Temporal's time-skipping test server, every activity replaced: the plan
+# gives waves and the policy over the defaults, a host's update ends as ends(host, attempt) says (an exception: its
+# worker was lost), a soak's check fails the hosts in soured. act(handle, wait) drives it; wait() returns once a stage
+# waits for an approval or the pipeline ended. (what it recorded, the hosts it updated in order, the waves soak-checked)
+# or why it couldn't run
+def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soured=(), refuse=None):
+    from temporalio import activity
+    from temporalio.client import WorkflowExecutionStatus
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    recorded, updated, soaked = [], [], []
+    logging.getLogger("temporalio").setLevel(logging.ERROR)  # not the failures the tests inject
+
+    @activity.defn(name="plan_stage")
+    def plan_stage(p, start):
+        return {"waves": waves, "rollout": {**rollout.ROLLOUT_DEFAULTS, "soak": 0, **policy}}
+
+    @activity.defn(name="begin_stage")
+    def begin_stage(p, stage, start):
+        if refuse:
+            raise pipeline.ApplicationError(refuse, non_retryable=True)
+        recorded.append(("-", "run", "start", stage))
+
+    @activity.defn(name="update_host")
+    def update_host(p, stage, wave, host, start):
+        updated.append(host)
+        return {"host": host, "state": ends(host, activity.info().attempt), "target": "2.0",
+                "before": {"version": "1.0"}}
+
+    @activity.defn(name="soak_check")
+    def soak_check(p, stage, wave, done, waited):
+        soaked.append(wave)
+        return [o["host"] for o in done if o["host"] in soured]
+
+    @activity.defn(name="record")
+    def record(e):
+        recorded.append((e["host"], e["step"], e["state"], e.get("wave") or e["stage"]))
+
+    @activity.defn(name="end_stage")
+    def end_stage(p, stage, outcomes, halted):
+        recorded.append(("-", "run", "end", stage))
+        return []
+
+    @activity.defn(name="report")
+    def report(p):
+        return {"result": "-"}
+
+    async def main():
+        try:
+            env = await WorkflowEnvironment.start_time_skipping()
+        except Exception as e:  # its download failed: offline
+            return f"no Temporal test server: {e}"
+        async with env:
+            with ThreadPoolExecutor(8) as pool:
+                async with Worker(env.client, task_queue=pipeline.QUEUE, workflows=[workflow.Rollout],
+                                  activities=[plan_stage, begin_stage, update_host, soak_check, record, end_stage,
+                                              report], activity_executor=pool):
+                    handle = await env.client.start_workflow(workflow.Rollout.run, {
+                        "plan": {}, "faults": [], "reset_timeout": 900, "actor": "t", "scenario": "none"},
+                        id=f"pipeline-test-{os.getpid()}-{time.monotonic_ns()}", task_queue=pipeline.QUEUE)
+
+                    async def wait():
+                        while ((await handle.describe()).status == WorkflowExecutionStatus.RUNNING
+                               and not (await handle.query(workflow.Rollout.state))["waiting"]):
+                            await env.sleep(30)
+                    # a minute at most: a workflow that never ends fails the test
+                    await asyncio.wait_for(act(handle, wait), 60)
+                    await asyncio.wait_for(handle.result(), 60)
+        return recorded, updated, soaked
+    return asyncio.run(main())
+
+
+# The pipeline, on 26 hosts whose update is replaced (no BMC touched): no stage starts before a person approves it, an
+# approval with nothing waiting is refused; each wave is judged on its own hosts, not diluted by the waves before it
+# (1 of wave 2's 4 is 25 %, though 1 of the 21 tried so far is under 10 %); and once a wave's failures halt its gate
+# whatever its other hosts do, those aren't started. A stage that can't start (a lock held) is refused
 def test_run_gates():
-    found, policy = lab(), {"allow_downgrade": True, "accept_no_rollback": False, "images": catalog(), "drain": None}
-    result = rollout.check(found, {MODEL: {BMC: TARGET}}, BMC, policy)
-    waves = {"wave 1": [f"w1-{n}" for n in range(20)], "wave 2": [f"w2-{n}" for n in range(4)], "wave 3": ["w3-0"]}
-    servers = [{"host": h, "rack": "r1", "writable": True} for hosts in waves.values() for h in hosts]
-    runs = Path(tempfile.mkdtemp())
-    plan = runs / "pipeline-t" / "plan.json"
-    plan.parent.mkdir()
-    plan.write_text(json.dumps({
-        "component": BMC, "baseline": "-", "images": "-", "allow_downgrade": True, "accept_no_rollback": False,
-        "inputs": {}, "waves": {"canary": ["c1"], **waves}, "servers": {s["host"]: s for s in servers},
-        "rollout": {**rollout.ROLLOUT_DEFAULTS, "file": None, "strict_waves": 1, "failure_rate": 0.1,
-                    "max_parallel": 1, "soak": 0}, "verdicts": {}}))
-    step = {"servers": servers, "reads": [(found, 0.0)] * len(servers), "results": [result] * len(servers),
-            "baselines": {}, "policy": policy, "read_at": "00:00:00 UTC"}
+    from temporalio.client import WorkflowUpdateFailedError
+    waves = {"canary": ["c1"], "wave 1": [f"w1-{n}" for n in range(20)], "wave 2": [f"w2-{n}" for n in range(4)],
+             "wave 3": ["w3-0"]}
+    seen = {}
+
+    async def act(handle, wait):
+        try:
+            await handle.execute_update(workflow.Rollout.approve, "early")
+            raise AssertionError("an approval was taken while nothing waited for one")
+        except WorkflowUpdateFailedError:
+            pass
+        await wait()
+        seen["canary"] = list(ran)
+        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await wait()
+        seen["waves"] = list(ran)
+        await handle.execute_update(workflow.Rollout.approve, "cvag")
     ran = []
+    out = run_workflow(waves, {"strict_waves": 1, "failure_rate": 0.1, "max_parallel": 1}, act,
+                       ends=lambda host, attempt: ran.append(host) or ("failed" if host == "w2-0" else "updated"))
+    if isinstance(out, str):
+        return out
+    recorded, updated, _ = out
+    assert seen == {"canary": [], "waves": ["c1"]}, seen  # each stage waited for its approval
+    assert updated == ["c1", *waves["wave 1"], "w2-0"], updated  # wave 2 halted after its first host
+    gates = [(wave, state) for host, step, state, wave in recorded if step == "gate"]
+    assert gates == [("canary", "passed"), ("wave 1", "passed"), ("wave 2", "halted")], gates
+    assert ("-", "approval", "approved", "waves") in recorded and ("-", "run", "end", "waves") in recorded
+    # a stage that can't start: refused, recorded, no host touched
+    out = run_workflow({"canary": ["c1"]}, {}, lambda handle, wait: approve_all(handle, wait), refuse="locked: c1")
+    assert out[1] == [] and ("-", "run", "refused", "canary") in out[0], out
 
-    def run_host(server, key, baselines, policy, rec):
-        ran.append(server["host"])
-        state = "failed" if server["host"] == "w2-0" else "updated"
-        rec(server["host"], "done", state)
-        return {"host": server["host"], "server": server, "state": state}
 
-    def canary(gate):
-        (runs / "pipeline-t-canary.jsonl").write_text(json.dumps(
-            {"at": "2026-11-25T10:00:00+00:00", "host": "-", "step": "gate", "state": gate, "wave": "canary"}) + "\n")
-    args = SimpleNamespace(plan=str(plan), stage="waves", yes=True, fault=None, reset_timeout=900)
-    with (patch.object(rollout, "RUNS", runs), patch.object(rollout, "load_servers", lambda: servers),
-          patch.object(rollout, "prepare", lambda args: step), patch.object(rollout, "run_host", run_host),
-          patch.object(rollout, "state_db", lambda pipeline: SimpleNamespace(broken=False)),
-          patch.object(rollout, "lock", lambda *a: []), patch.object(rollout, "release", lambda *a: []),
-          patch.object(rollout, "save_event", lambda *a: None), patch.object(rollout, "push_event", lambda *a: None),
-          patch.object(rollout, "push_metrics", lambda *a: None)):
-        for gate in (None, "halted"):  # no canary run, or a canary that halted: the waves stage doesn't start
-            if gate:
-                canary(gate)
-            try:
-                rollout.run(args)
-                raise AssertionError(f"the waves stage ran after a canary that was {gate or 'never run'}")
-            except SystemExit as e:
-                assert "canary" in str(e) and ran == [], (e, ran)
-        canary("passed")
-        rollout.run(args)
-    assert args.exit_code == 1 and ran == waves["wave 1"] + ["w2-0"], ran  # wave 2 halted after its first host
-    record = runs / "pipeline-t-waves.jsonl"
-    gates = [e for e in rollout.events_of([record]) if e["step"] == "gate"]
-    assert [(g["wave"], g["state"], g["failed"], g["tried"]) for g in gates] == [
-        ("wave 1", "passed", 0, 20), ("wave 2", "halted", 1, 1)], gates
-    doc = rollout.pipeline_report(None, rollout.events_of([record]), "pipeline-t", [record])
-    left = [(d["host"], d["state"], d["why"]) for d in doc["waves"][1]["hosts"][1:]]
-    assert all(state == "untouched" and "not started" in why for _, state, why in left), left
+# Every stage approved as soon as it waits, until the pipeline ends
+async def approve_all(handle, wait):
+    from temporalio.client import WorkflowExecutionStatus
+    await wait()
+    while (await handle.describe()).status == WorkflowExecutionStatus.RUNNING:
+        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await wait()
+
+
+# A host whose worker was lost mid-update (killed, restarted): its activity is never run again, as the push or reset
+# isn't re-sent blindly; it ends needs_attention, recorded, and the gate halts
+def test_worker_lost():
+    def ends(host, attempt):
+        if attempt == 1:
+            raise RuntimeError("the worker went away")
+        return "updated"
+    out = run_workflow({"canary": ["c1"], "wave 1": ["a1"]}, {}, approve_all, ends=ends)
+    if isinstance(out, str):
+        return out
+    recorded, updated, _ = out
+    assert updated == ["c1"], updated  # once: not retried
+    assert ("c1", "done", "needs_attention", "canary") in recorded and ("-", "gate", "halted", "canary") in recorded
 
 
 # The state database drops the run's connection (it restarted, the network dropped): the run goes on, its events
@@ -678,12 +754,12 @@ def test_state_retry():
         db = rollout.state_db()
     except SystemExit as e:
         return str(e)
-    lost, p = rollout.state_db("test-lost"), f"test-{os.getpid()}-retry"
+    lost, p = rollout.state_db(), f"test-{os.getpid()}-retry"
     db.execute("SELECT pg_terminate_backend(%s, 5000)", (lost.info.backend_pid,))
     event = lambda n: {"pipeline": p, "host": "h1", "stage": "canary", "wave": "canary", "step": "update",
                        "state": "start", "at": f"2026-11-25T10:00:0{n}+00:00", "n": n}
     state, named, now = {"db": lost}, [], [0.0]
-    with (db.transaction(), patch.object(rollout, "connect", lambda pipeline: named.append(pipeline) or db),
+    with (db.transaction(), patch.object(rollout, "connect", lambda: named.append(p) or db),
           patch.object(rollout, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))):
         rollout.save_event(state, event(1))  # the connection is gone: kept for later
         rollout.save_event(state, event(2))  # before RETRY_AFTER: not tried
@@ -693,127 +769,122 @@ def test_state_retry():
         assert named == [p] and state["pending"] == [] and state["db"] is db
         assert db.execute("SELECT array_agg(event->>'n' ORDER BY id) FROM events WHERE pipeline = %s",
                           (p,)).fetchone() == (["1", "2", "3"],)
+        # a host's end with its events still waiting: they go in once the database is back, tried until then
+        kept = SimpleNamespace(broken=False, transaction=db.transaction, cursor=db.cursor, close=lambda: None)
+        tries = iter([lambda: lost, lambda: kept])  # the second, the test's connection, which flush can't close
+        state = {"pending": [event(4)], "retry": now[0] + 1}
+        with (patch.object(rollout, "connect", lambda: next(tries)()),
+              patch.object(pipeline, "time", SimpleNamespace(sleep=lambda s: None))):
+            pipeline.flush(state)
+        assert state["pending"] == [] and db.execute("SELECT count(*) FROM events WHERE pipeline = %s AND "
+                                                     "event->>'n' = '4'", (p,)).fetchone() == (1,)
         raise rollout.psycopg.Rollback  # a test's events never reach the history
 
 
-# Loki or the Pushgateway down: a failed push waits RETRY_AFTER, then pushes again, for the whole run, not just once
+# Loki down: a failed push waits RETRY_AFTER, then pushes again, for the whole run, not just once
 def test_push_retry():
     tries = []
 
     def down(*args, **kwargs):
         tries.append(args[0])
         raise rollout.requests.ConnectionError("down")
-    record = Path(tempfile.mkdtemp()) / "run.jsonl"
-    record.write_text(json.dumps({"at": "2026-11-25T10:00:00+00:00", "host": "-", "step": "run", "state": "start",
-                                  "waves": {"canary": ["h1"]}, "failure_rate": 0.1}) + "\n")
     event = {"at": "2026-11-25T10:00:00+00:00", "host": "h1", "step": "done", "state": "updated", "pipeline": "p"}
-    pushes = {"post": lambda state: rollout.push_event(event, state),
-              "put": lambda state: rollout.push_metrics(record, "site/lab/pipeline/p/stage/canary", state)}
-    now = [0.0]
-    with (patch.dict(os.environ, {"LOKI": "http://loki", "PUSHGATEWAY": "http://pushgateway"}),
+    now, state = [0.0], {}
+    with (patch.dict(os.environ, {"LOKI": "http://loki"}), patch.object(rollout.requests, "post", down),
           patch.object(rollout, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))):
-        for method, push in pushes.items():
-            state = {}
-            with patch.object(rollout.requests, method, down):
-                push(state)
-                push(state)  # before RETRY_AFTER: not tried
-                assert len(tries) == 1, (method, tries)
-                now[0] += rollout.RETRY_AFTER
-                push(state)
-                assert len(tries) == 2, (method, tries)
-            tries.clear()
+        rollout.push_event(event, state)
+        rollout.push_event(event, state)  # before RETRY_AFTER: not tried
+        assert len(tries) == 1, tries
+        now[0] += rollout.RETRY_AFTER
+        rollout.push_event(event, state)
+        assert len(tries) == 2, tries
 
 
-# A run that died (kill -9, a lost login, its host down) holds its locks with no end recorded and no connection left:
-# dead_runs lists it and the report calls it incomplete, with its hosts in action needed, not running. A live run, or
-# one that ended and left a host for a person, isn't listed. The database part needs the state database
-def test_dead_runs():
+# How a pipeline stands, as its report says: a stage started and not ended is running while Temporal runs its workflow,
+# incomplete once it doesn't; a stage waiting for its approval is awaiting it; a stage that didn't start is refused
+def test_report_results():
     at = lambda s: f"2026-11-25T10:00:{s}+00:00"
-    events = [{"at": at("00"), "host": "-", "step": "run", "state": "start", "waves": {"canary": ["h1"]},
-               "failure_rate": 0.1},
-              {"at": at("01"), "host": "h1", "step": "update", "state": "start", "method": "push"}]
-    assert rollout.pipeline_report(None, events, "p", [])["result"] == "running"
-    doc = rollout.pipeline_report(None, events, "p", [], alive=False)
+    plan = {"waves": {"canary": ["h1"], "wave 1": ["h2"]}, "verdicts": {}}
+    waiting = [{"at": at("00"), "host": "-", "step": "plan", "state": "saved", "stage": "plan"},
+               {"at": at("01"), "host": "-", "step": "approval", "state": "waiting", "stage": "canary"}]
+    started = [*waiting[:1], {"at": at("02"), "host": "-", "step": "approval", "state": "approved", "stage": "canary",
+                              "actor": "cvag"},
+               {"at": at("03"), "host": "-", "step": "run", "state": "start", "stage": "canary"},
+               {"at": at("04"), "host": "h1", "step": "update", "state": "start", "method": "push"}]
+    doc = rollout.pipeline_report(plan, waiting, "p")
+    assert (doc["result"], doc["waiting"]) == ("awaiting approval", "canary"), doc["result"]
+    assert rollout.pipeline_report(plan, waiting, "p", alive=False)["result"] == "incomplete"
+    doc = rollout.pipeline_report(plan, started, "p")
+    assert (doc["result"], doc["run"]["approved"]) == ("running", {"canary": "cvag"}), doc["result"]
+    doc = rollout.pipeline_report(plan, started, "p", alive=False)
     assert doc["result"] == "incomplete" and [d["host"] for d in doc["action_needed"]] == ["h1"], doc["result"]
-    # make report asks the state database whether the run is alive
-    runs = Path(tempfile.mkdtemp())
-    (runs / "pipeline-d").mkdir()
-    (runs / "pipeline-d" / "plan.json").write_text(json.dumps({"waves": {"canary": ["h1"]}, "verdicts": {}}))
-    (runs / "pipeline-d-canary.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-    asked = []
-    with patch.object(rollout, "alive", lambda pipeline: asked.append(pipeline) or False):
-        rollout.report(SimpleNamespace(plan=str(runs / "pipeline-d" / "plan.json"),
-                                       record=[str(runs / "pipeline-d-canary.jsonl")], save=str(runs / "report.json"),
-                                       details=False, host=None))
-    assert asked == ["pipeline-d"] and json.loads((runs / "report.json").read_text())["result"] == "incomplete"
-
-    try:
-        db = rollout.state_db()
-    except SystemExit as e:
-        return str(e)
-    p = f"test-{os.getpid()}-dead"
-    run = rollout.state_db(p)
-    dead = lambda: db.execute("SELECT hosts FROM dead_runs WHERE pipeline = %s", (p,)).fetchall()
-    try:
-        assert rollout.lock(run, p, "canary", [f"{p}-h1"]) == []
-        assert dead() == [] and rollout.alive(p) is True  # its connection is there: still going
-        run.close()
-        for _ in range(50):  # the server sees the connection close within milliseconds
-            if dead():
-                break
-            time.sleep(0.05)
-        assert dead() == [(1,)] and rollout.alive(p) is False
-        with db.transaction():  # its end recorded: the lock is a host left for a person, not a dead run
-            rollout.save_event({"db": db}, {"pipeline": p, "host": "-", "stage": "canary", "wave": None, "step": "run",
-                                            "state": "end", "at": at("02")})
-            assert dead() == []
-            raise rollout.psycopg.Rollback
-    finally:
-        db.execute("DELETE FROM host_locks WHERE pipeline = %s", (p,))
+    refused = [*waiting, {"at": at("02"), "host": "-", "step": "run", "state": "refused", "stage": "canary",
+                          "detail": "locked: h1 by pipeline-x"}]
+    doc = rollout.pipeline_report(plan, refused, "p")
+    assert (doc["result"], doc["refused"]) == ("refused", "locked: h1 by pipeline-x"), doc["result"]
+    assert any("REFUSED" in str(part) for part in rollout.render(doc))
 
 
-# The pipeline dashboard's Result and its list of pipelines read pipeline_results: a stage started and not ended is
-# running while its run's connection is there and incomplete once it's gone (the run died); then cancelled, halted or
-# passed by the events, and a plan that blocked every host halted, as push_blocked saves it. Needs the state database
+# The pipeline dashboard reads the state database: each pipeline's result (pipeline_results) as its events go, a plan
+# that blocked every host halted; every host of its plan where it is (pipeline_hosts); and make report reads its plan
+# and events there, asking Temporal whether its workflow runs. Needs the state database
 def test_pipeline_results():
     try:
         db = rollout.state_db()
     except SystemExit as e:
         return str(e)
     p = f"test-{os.getpid()}-results"
-    run = rollout.state_db(p)
 
     def result(pipeline=p):
-        db.execute("SELECT pg_stat_clear_snapshot()")  # else a transaction reads pg_stat_activity once
         return db.execute("SELECT result FROM pipeline_results WHERE pipeline = %s", (pipeline,)).fetchone()[0]
 
-    def event(step, state, **detail):
-        rollout.save_event({"db": db}, {"pipeline": p, "host": "-", "stage": "canary", "wave": None, "step": step,
-                                        "state": state, "at": "2026-11-26T10:00:00+00:00", **detail})
-    with db.transaction():  # rolled back: a test's events never reach the history
+    def event(step, state, host="-", **detail):
+        rollout.insert(db, [{"pipeline": p, "host": host, "stage": "canary", "wave": None, "step": step,
+                             "state": state, "at": "2026-11-26T10:00:00+00:00", **detail}])
+    plan = {"waves": {"canary": ["h1"], "wave 1": ["h2"]},
+            "verdicts": {"h1": {"verdict": "go"}, "h2": {"verdict": "go"}, "h3": {"verdict": "block"}}}
+    hosts = lambda: db.execute("SELECT host, wave, state FROM pipeline_hosts WHERE pipeline = %s ORDER BY host",
+                               (p,)).fetchall()
+    with db.transaction():  # rolled back: a test's plans and events never reach the history
+        for pipeline_ in (p, f"{p}-plan"):
+            db.execute("INSERT INTO plans (pipeline, site, plan) VALUES (%s, 'lab', %s::jsonb)",
+                       (pipeline_, json.dumps(plan)))
+        event("plan", "saved")
+        assert result() == "nothing to do"
+        assert hosts() == [("h1", "canary", "untouched"), ("h2", "wave 1", "untouched"), ("h3", None, "blocked")]
+        event("approval", "waiting")
+        assert result() == "awaiting approval"
+        event("approval", "approved")
         event("run", "start")
-        assert result() == "running"
-        run.close()
-        for _ in range(50):  # the server sees the connection close within milliseconds
-            if result() == "incomplete":
-                break
-            time.sleep(0.05)
-        assert result() == "incomplete"
+        event("update", "start", host="h1")
+        assert result() == "running" and hosts()[0] == ("h1", "canary", "running")
+        event("done", "updated", host="h1")
+        event("soak", "passed", host="h1")
         event("gate", "passed", wave="canary")
         event("run", "end")
-        assert result() == "passed"
+        assert result() == "passed" and hosts()[0] == ("h1", "canary", "updated")
+        event("approval", "waiting")
+        assert result() == "awaiting approval"
+        # make report: the plan and events from here, Temporal asked
+        asked = []
+        with (patch.object(rollout, "state_db", lambda: contextlib.nullcontext(db)),
+              patch.object(pipeline, "alive", lambda name: asked.append(name) or False)):
+            saved = Path(tempfile.mkdtemp()) / "report.json"
+            rollout.report(SimpleNamespace(pipeline=p, save=str(saved), details=False, host=None))
+        assert asked == [p] and json.loads(saved.read_text())["result"] == "incomplete"
         event("run", "cancelled", wave="wave 1")
         assert result() == "cancelled"
+        event("run", "refused")
+        assert result() == "refused"
         event("gate", "halted", wave="wave 1")
         assert result() == "halted"
-        with patch.object(rollout, "connect", lambda pipeline: contextlib.nullcontext(db)):
-            rollout.push_blocked(SimpleNamespace(save=f"lab/runs/{p}-plan/plan.json"), 10, "every host is blocked")
+        rollout.insert(db, rollout.blocked_events(f"{p}-plan", 10, "every host is blocked"))
         assert result(f"{p}-plan") == "halted"
         raise rollout.psycopg.Rollback
 
 
-# make cancel: a pipeline asked to stop starts no wave after the one under way. Its report says CANCELLED and who asked,
-# the waves it never started didn't run, its metrics say so; and a soak under way ends at once, re-checking nothing
+# make cancel: a pipeline asked to stop starts no wave after the one under way, and a soak under way ends at once,
+# checking nothing. Its report says CANCELLED and who asked, and the waves it never started didn't run
 def test_cancel():
     at = lambda s: f"2026-10-15T10:00:{s}+00:00"
     why = "cancelled before wave 1, by cvag@lab at 2026-10-15T10:00:04Z"
@@ -827,20 +898,28 @@ def test_cancel():
          "limit": 0.1, "strict": True, "soak_failed": 0},
         {"at": at("04"), "host": "-", "step": "run", "state": "cancelled", "wave": "wave 1", "detail": why},
         {"at": at("05"), "host": "-", "step": "run", "state": "end", "detail": why}]
-    doc = rollout.pipeline_report(None, events, "p", [])
+    doc = rollout.pipeline_report(None, events, "p")
     assert (doc["result"], doc["cancelled"]) == ("cancelled", why), doc["result"]
     wave1 = doc["waves"][1]
     assert wave1["gate"]["result"] == "not run" and wave1["hosts"][0]["why"] == "cancelled: its wave never started"
-    text = rollout.metrics(doc)
-    assert "rollout_cancelled 1" in text and "rollout_running 0" in text
     assert any("CANCELLED" in str(part) for part in rollout.render(doc))
 
-    def recheck(*args):
-        raise AssertionError("a cancelled soak re-checked a host")
-    with patch.object(rollout, "post_check", recheck):
-        started = time.monotonic()
-        assert rollout.soak([{"state": "updated"}], BMC, 600, lambda *a, **k: None, cancelled=lambda: True) == []
-        assert time.monotonic() - started < 1
+    # the workflow: the canary's soak runs its length and checks its host; wave 1's is cut by the cancel, which checks
+    # nothing, and wave 2 never starts
+    async def act(handle, wait):
+        await wait()
+        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await wait()
+        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        while "wave 1's soak" not in (await handle.query(workflow.Rollout.state))["status"]:
+            await asyncio.sleep(0.05)
+        await handle.signal(workflow.Rollout.stop, "cvag")
+    out = run_workflow({"canary": ["c1"], "wave 1": ["a1"], "wave 2": ["b1"]}, {"soak": 600}, act)
+    if isinstance(out, str):
+        return out
+    recorded, updated, soaked = out
+    assert (updated, soaked) == (["c1", "a1"], ["canary"]), (updated, soaked)
+    assert ("-", "run", "cancelled", "wave 2") in recorded, recorded
 
 
 # Who: ROLLOUT_ACTOR when what started the run sets it, else the account sudo came from, else the account, at the host.
@@ -968,8 +1047,8 @@ def test_ways_in():
     poller.update_targets_of = real
 
 
-# Metrics are built mid-run, when a host can have a failed update task and no end yet: that must not raise
-def test_metrics_mid_run():
+# The report mid-run, when a host can have a failed update task and no end yet: that must not raise
+def test_report_mid_run():
     at = lambda s: f"2026-10-02T18:{s}+00:00"
     events = [
         {"at": at("00:00"), "host": "-", "step": "run", "state": "start", "waves": {"wave 1": ["h1"]},
@@ -979,44 +1058,9 @@ def test_metrics_mid_run():
         {"at": at("00:09"), "host": "h1", "step": "update", "state": "Exception", "task": {
             "uri": "/redfish/v1/TaskService/Tasks/0", "state": "Exception", "messages": [
                 {"severity": "Critical", "message_id": "TaskEvent.1.0.TaskAborted", "message": "aborted"}]}}]
-    doc = rollout.pipeline_report(None, events, "run", [])
+    doc = rollout.pipeline_report(None, events, "run")
     assert doc["result"] == "running" and doc["waves"][0]["hosts"][0]["state"] == "running"
-    text = rollout.metrics(doc)
-    assert 'rollout_hosts{wave="wave 1",state="running"} 1' in text and "rollout_running 1" in text
-    # Pushed again at the end: no series of the push before vanishes, so the last value in a time range is the run as
-    # it stands; a host's info rows, whose labels change, rank by the time of its latest event
-    end = rollout.metrics(rollout.pipeline_report(None, events + [
-        {"at": at("00:10"), "host": "h1", "step": "done", "state": "failed", "detail": "aborted"},
-        {"at": at("00:10"), "host": "-", "step": "run", "state": "end"}], "run", []))
-    series = lambda t: {l.rsplit(" ", 1)[0] for l in t.splitlines() if l and not l.startswith("rollout_host_info")}
-    assert series(text) <= series(end), series(text) - series(end)
-    assert 'rollout_hosts{wave="wave 1",state="running"} 0' in end and "rollout_running 0" in end
-    info = lambda t: float(next(l for l in t.splitlines() if l.startswith("rollout_host_info")).rsplit(" ", 1)[1])
-    assert info(end) > info(text) > 0
-    # Pushed mid-run, a host the run hasn't reached yet takes its versions from the plan, not "-"
-    record = Path(tempfile.mkdtemp()) / "run.jsonl"
-    record.write_text("".join(json.dumps(e) + "\n" for e in events))
-    plan = {"waves": {"wave 1": ["h1"], "wave 2": ["h2"]}, "planned": 10,
-            "verdicts": {h: {"verdict": "go", "running": "1.0", "target": "2.0"} for h in ("h1", "h2")}}
-    pushed = []
-
-    class Pushgateway:
-        def raise_for_status(self) -> None:
-            pass
-    with (patch.dict(os.environ, {"PUSHGATEWAY": "http://pushgateway"}),
-          patch.object(rollout.requests, "put", lambda url, data, timeout: pushed.append(data) or Pushgateway())):
-        rollout.push_metrics(record, "site/lab", {}, plan)
-    assert 'host="h2",state="untouched",before="1.0",target="2.0",after="-"' in pushed[0], pushed
-    # The timeline's value: h1 in its update step, h2 not reached
-    assert 'rollout_host_step{wave="wave 1",host="h1"} 3' in pushed[0], pushed
-    assert 'rollout_host_step{wave="wave 2",host="h2"} 0' in pushed[0], pushed
-    assert "rollout_hosts_drained 0" in pushed[0] and "rollout_seconds 9" in pushed[0], pushed
-    assert "rollout_planned_hosts 10" in pushed[0], pushed  # the whole plan, even if this stage is its canary
-    # A host drained and not given back is out of service: it counts until its undrain is done
-    drained = [*events, {"at": at("00:10"), "host": "h1", "step": "drain", "state": "done"}]
-    assert "rollout_hosts_drained 1" in rollout.metrics(rollout.pipeline_report(None, drained, "run", []))
-    given_back = [*drained, {"at": at("00:11"), "host": "h1", "step": "undrain", "state": "done"}]
-    assert "rollout_hosts_drained 0" in rollout.metrics(rollout.pipeline_report(None, given_back, "run", []))
+    assert rollout.render(doc)
 
 
 # Each event goes to Loki as one JSON line, labelled only job and site: the pipeline, wave and host are in the line
@@ -1044,7 +1088,6 @@ def test_plan_to_loki():
     class Loki:
         def raise_for_status(self) -> None:
             pass
-    args = type("Args", (), {"save": "lab/runs/pipeline-p/plan.json"})()
     servers = [{"host": "h1"}, {"host": "h2"}]
     results = [{"verdict": "go", "running": "1.0", "want": "2.0", "reasons": [], "component": BMC,
                 "rollback": "reinstall 1.0 from bmc/1.0.tar", "ab": "not reported: one image",
@@ -1054,9 +1097,10 @@ def test_plan_to_loki():
                 "checks": [{"check": "image in the catalog", "ok": False, "detail": "no image"}]}]
     with (patch.dict(os.environ, {"LOKI": "http://loki"}),
           patch.object(rollout.requests, "post", lambda url, json, timeout: sent.append(json) or Loki())):
-        rollout.push_plan(args, servers, [(lab(), 0.0)] * 2, results, [("canary", [servers[0]])],
-                          {"canary_per_model": 1, "waves": [100.0], "max_per_rack": 0, "strict_waves": 1,
-                           "failure_rate": 0.1, "max_parallel": 0, "soak": 0})
+        saved = {"at": "2026-11-26T10:00:00+00:00", "host": "-", "step": "plan", "state": "saved",
+                 "pipeline": "pipeline-p", "stage": "plan"}
+        rollout.push_plan(saved, {"servers": servers, "reads": [(lab(), 0.0)] * 2, "results": results,
+                                  "planned": [("canary", [servers[0]])]})
     events = [json.loads(b["streams"][0]["values"][0][1]) for b in sent]
     assert [(e["host"], e["step"], e["state"], e.get("wave")) for e in events] == [
         ("-", "plan", "saved", None), ("h1", "plan", "go", "canary"), ("h1", "pre-flight check", "passed", "canary"),
@@ -1068,26 +1112,50 @@ def test_plan_to_loki():
         "Manager.Reset GracefulRestart", False, "reinstall 1.0 from bmc/1.0.tar"), events[1]
 
 
-# A plan that blocks every host stops the pipeline before any stage: it still ends in Loki and pushes its blocked hosts
-# and the halt, so the dashboard lists it (its pipeline list reads the Pushgateway) and shows it HALTED, blocked
+# A plan that blocks every host stops the pipeline before any stage: its gate halts and it ends, as a stage would, so
+# the dashboard lists it HALTED (test_pipeline_results) and its report says blocked
 def test_blocked_plan_to_grafana():
-    sent, pushed = [], []
-
-    class Ok:
-        def raise_for_status(self) -> None:
-            pass
-    args = type("Args", (), {"save": "lab/runs/pipeline-p/plan.json"})()
-    # no state database here: test_pipeline_results checks what goes there
-    with (patch.dict(os.environ, {"LOKI": "http://loki", "PUSHGATEWAY": "http://pushgateway", "STATE_DB": ""}),
-          patch.object(rollout.requests, "post", lambda url, json, timeout: sent.append(json) or Ok()),
-          patch.object(rollout.requests, "put", lambda url, data, timeout: pushed.append((url, data)) or Ok())):
-        rollout.push_blocked(args, 10, "every host to update is blocked")
-    end = json.loads(sent[0]["streams"][0]["values"][0][1])
+    halt, end = rollout.blocked_events("pipeline-p", 10, "every host to update is blocked")
+    assert (halt["step"], halt["state"], halt["wave"], halt["blocked"]) == ("gate", "halted", "plan", 10), halt
     assert (end["pipeline"], end["stage"], end["step"], end["state"]) == ("pipeline-p", "plan", "run", "end"), end
-    url, body = pushed[0]
-    assert url == f"http://pushgateway/metrics/job/rollout/site/{rollout.SITE.name}/pipeline/pipeline-p/stage/plan"
-    assert 'rollout_hosts{wave="plan",state="blocked"} 10' in body and 'rollout_gate_halted{wave="plan"} 1' in body
-    assert f'rollout_scenario{{scenario="{rollout.SCENARIO}"}} 1' in body  # which bad update, for the dashboard
+    doc = rollout.pipeline_report({"waves": {}, "verdicts": {"h1": {"verdict": "block", "reasons": ["no image"]}}},
+                                  [halt, end], "pipeline-p")
+    assert doc["result"] == "blocked" and doc["left_out"][0]["state"] == "blocked", doc["result"]
+
+
+# The exporter's BMCs follow NetBox, read again every --inventory-interval: a host added is read from then on, one
+# removed is no longer read or served and logs out, and one whose entry changed (here its account) is read again as
+# NetBox has it now, once its old thread ended, never two reads of one BMC at once
+def test_inventory_reread():
+    reading, ended, at_once = set(), [], []
+
+    def read(server):  # 30 ms, longer than the interval: a host is read all the time
+        at_once.extend([server["host"]] if server["host"] in reading else [])
+        reading.add(server["host"])
+        time.sleep(0.03)
+        reading.discard(server["host"])
+        return [f'redfish_up{{host="{server["host"]}",account="{server.get("username_env")}"}} 1']
+
+    def until(check):  # the threads read every 20 ms: half a second is plenty
+        end = time.monotonic() + 0.5
+        while not check() and time.monotonic() < end:
+            time.sleep(0.01)
+        return check()
+    readers = poller.Readers(read, 0.02, ended.append)
+    a, b = {"host": "a", "username_env": "LAB_USERNAME"}, {"host": "b", "username_env": "LAB_USERNAME"}
+    assert readers.apply([a, b]) == (["a", "b"], [], [])
+    served = lambda: sorted(readers.samples())
+    assert until(lambda: len(served()) == 2), served()
+    c, a2 = {"host": "c", "username_env": "LAB_USERNAME"}, {**a, "username_env": "DELL_USERNAME"}
+    assert until(lambda: "a" in reading)  # its entry changes while it's being read
+    assert readers.apply([a2, c]) == (["c"], ["b"], ["a"])
+    assert until(lambda: served() == ['redfish_up{host="a",account="DELL_USERNAME"} 1',
+                                      'redfish_up{host="c",account="LAB_USERNAME"} 1']), served()
+    assert until(lambda: sorted(ended) == ["a", "b"]), ended  # b removed and a's old thread: their sessions go
+    assert readers.apply([a2, c]) == ([], [], [])  # the same inventory: nothing restarted
+    readers.apply([])
+    assert until(lambda: served() == [] and sorted(ended) == ["a", "a", "b", "c"]), (served(), ended)
+    assert at_once == [], at_once
 
 
 # The exporter's samples are one series each: two sensors of one name (iLO 4's power supplies) stay two series.

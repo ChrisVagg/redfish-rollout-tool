@@ -3,11 +3,15 @@
 # the sandbox's checks, the upload into the store; the catalog itself, catalog/<site>/, is YAML in git, not a service.
 #   netbox, netbox-postgres, netbox-redis   the inventory, http://127.0.0.1:8000
 #   netbox-worker                           NetBox's background jobs: pulls the catalog from git into NetBox every minute
-#   state-postgres                          the rollout state, 127.0.0.1:5432
+#   state-postgres                          the rollout state: plans, events, locks, 127.0.0.1:5432
+#   temporal, temporal-postgres, temporal-ui
+#                                           the workflow engine: where each pipeline is, its timers and approvals;
+#                                           the sites' workers connect to it on 127.0.0.1:7233; its UI, no write actions,
+#                                           on http://127.0.0.1:8233
 #   store                                   the approved images; each site's cache reads them over S3, :8333
 #   sandbox                                 the ingest's checks of each downloaded package, run once per ingest
-#   pushgateway, prometheus, loki, grafana  observability: the sites' agents push to Prometheus, rollout.py to the
-#                                           Pushgateway and Loki; Grafana on http://127.0.0.1:3000
+#   prometheus, loki, grafana               observability: the sites' agents push to Prometheus, the workers their
+#                                           events to Loki; Grafana on http://127.0.0.1:3000
 name: redfish-control
 x-netbox-secrets: &netbox-secrets
   env_file: netbox/.netbox.env
@@ -66,15 +70,12 @@ services:
     healthcheck: {test: '[ "$$(valkey-cli --pass "$$REDIS_PASSWORD" --no-auth-warning ping)" = PONG ]', interval: 2s}
     volumes: ["netbox-redis:/data"]
 
-  # DB to store the rollout state, events and locks per host in the pipelines.
+  # DB to store the rollout state: each pipeline's plan, every event and a lock per host. Grafana and make report read it
   state-postgres:
     image: postgres:18-alpine
     env_file: state/.state.env
     restart: unless-stopped
     environment: [POSTGRES_DB=rollout, POSTGRES_USER=rollout]
-    # TCP keepalives: a run whose admin host vanished (no FIN, no RST) loses its connection after about 90 s, so
-    # dead_runs lists it, instead of the OS's 2 hours
-    command: [postgres, -c, tcp_keepalives_idle=60, -c, tcp_keepalives_interval=10, -c, tcp_keepalives_count=3]
     ports: ["127.0.0.1:5432:5432"]
     # over TCP, as rollout.py connects: the first start's schema runs on a server that listens on a socket only
     healthcheck: {test: pg_isready -q -h 127.0.0.1 -d rollout -U rollout, start_period: 20s, timeout: 30s, interval: 2s}
@@ -116,13 +117,60 @@ services:
       interval: 5s
       retries: 2
 
-  # rollout.py run pushes each run's metrics to pushgateway service and prometheus pulls them.
-  pushgateway:
-    image: prom/pushgateway:v1.11.3
+  # Temporal, the workflow engine: one workflow per pipeline (workflow.py), which a site's worker runs. It keeps where
+  # each one is, so a pipeline outlives a restart of its worker or of Temporal itself: the soak timer keeps its
+  # length, an approval waits for days. Its own PostgreSQL, apart from the state database: Temporal's schema is its
+  # own, set up and upgraded with the server by temporal-schema
+  temporal-postgres:
+    image: postgres:18-alpine
+    env_file: temporal/.temporal.env
     restart: unless-stopped
-    network_mode: host
-    command: [--web.listen-address=127.0.0.1:9091]
-  # rollout.py pushes events to loki.
+    environment: [POSTGRES_USER=temporal]
+    healthcheck: {test: pg_isready -q -h 127.0.0.1 -U temporal, start_period: 20s, timeout: 30s, interval: 2s}
+    volumes: ["temporal-postgres:/var/lib/postgresql"]
+  # Temporal's two databases, created on the first start, then their schemas brought to the server's version: before
+  # the server starts, every time, as an upgrade of the image needs it
+  temporal-schema:
+    image: temporalio/admin-tools:1.32.2
+    env_file: temporal/.temporal.env
+    environment: [SQL_PLUGIN=postgres12, SQL_HOST=temporal-postgres, SQL_PORT=5432, SQL_USER=temporal]
+    depends_on:
+      temporal-postgres: {condition: service_healthy}
+    entrypoint: [sh, -euc]
+    command:
+      - |
+        for db in temporal visibility; do
+          name=$$([ "$$db" = temporal ] && echo temporal || echo temporal_visibility)
+          temporal-sql-tool --db "$$name" create-database 2>/dev/null || true
+          temporal-sql-tool --db "$$name" setup-schema -v 0.0 2>/dev/null || true
+          temporal-sql-tool --db "$$name" update-schema -d "/etc/temporal/schema/postgresql/v12/$$db/versioned"
+        done
+  temporal:
+    image: temporalio/server:1.32.2
+    env_file: temporal/.temporal.env
+    restart: unless-stopped
+    environment: [DB=postgres12, POSTGRES_SEEDS=temporal-postgres, DB_PORT=5432, POSTGRES_USER=temporal,
+                  BIND_ON_IP=0.0.0.0, PROMETHEUS_ENDPOINT=0.0.0.0:9090,
+                  DYNAMIC_CONFIG_FILE_PATH=/etc/temporal/dynamicconfig.yaml, TEMPORAL_ALLOW_NO_AUTH=true]
+    depends_on:
+      temporal-schema: {condition: service_completed_successfully}
+    # the frontend, which the workers and the CLI connect to; the server's own metrics, which Prometheus scrapes
+    ports: ["127.0.0.1:7233:7233", "127.0.0.1:9233:9090"]
+    volumes: ["./temporal/dynamicconfig.yaml:/etc/temporal/dynamicconfig.yaml:ro"]
+    healthcheck: {test: nc -z 127.0.0.1 7233, start_period: 60s, timeout: 3s, interval: 2s}
+  # Each pipeline's workflow, step by step: its activities (a host each), its timers, who approved. Its write actions
+  # hidden: an approval and a cancel go through make approve and make cancel, which keep a wave from being cut
+  # mid-flash, and no one terminates a workflow by a click and leaves its locks held. Not a security boundary: without
+  # an authorizer, any client of the frontend may write
+  temporal-ui:
+    image: temporalio/ui:2.58.1
+    restart: unless-stopped
+    environment: [TEMPORAL_ADDRESS=temporal:7233, TEMPORAL_DEFAULT_NAMESPACE=rollout, TEMPORAL_DISABLE_WRITE_ACTIONS=true]
+    depends_on:
+      temporal: {condition: service_healthy}
+    ports: ["127.0.0.1:8233:8080"]
+
+  # The workers push each pipeline's events to Loki
   loki:
     image: grafana/loki:3.7.8
     restart: unless-stopped
@@ -164,6 +212,7 @@ volumes:
   netbox-postgres:
   netbox-redis:
   state-postgres:
+  temporal-postgres:
   store:
   prometheus:
   loki:

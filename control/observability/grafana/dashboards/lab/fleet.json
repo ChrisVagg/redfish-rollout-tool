@@ -150,7 +150,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "count((redfish_up{site=\"$site\",host=~\"$host\"} == 0) unless on (host) max by (host) (max_over_time(((rollout_host_step{site=\"$site\",host=~\"$host\"} > 0 < 10) and on (pipeline, stage) (rollout_running{site=\"$site\"} == 1) and on (pipeline, stage) (time() - push_time_seconds{job=\"rollout\",site=\"$site\"} < 1200))[1m:15s]))) or vector(0)",
+     "expr": "count((redfish_up{site=\"$site\",host=~\"$host\"} == 0) unless on (host) max by (host) (max_over_time((rollout_host_updating{site=\"$site\",host=~\"$host\"} == 1)[1m:15s]))) or vector(0)",
      "legendFormat": "down",
      "refId": "A",
      "instant": false,
@@ -161,7 +161,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "count((redfish_up{site=\"$site\",host=~\"$host\"} == 0) and on (host) max by (host) (max_over_time(((rollout_host_step{site=\"$site\",host=~\"$host\"} > 0 < 10) and on (pipeline, stage) (rollout_running{site=\"$site\"} == 1) and on (pipeline, stage) (time() - push_time_seconds{job=\"rollout\",site=\"$site\"} < 1200))[1m:15s]))) or vector(0)",
+     "expr": "count((redfish_up{site=\"$site\",host=~\"$host\"} == 0) and on (host) max by (host) (max_over_time((rollout_host_updating{site=\"$site\",host=~\"$host\"} == 1)[1m:15s]))) or vector(0)",
      "legendFormat": "updating",
      "refId": "B",
      "instant": false,
@@ -469,7 +469,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "(max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}) + on (host) (2 * (max by (host) (max_over_time(((rollout_host_step{site=\"$site\",host=~\"$host\"} > 0 < 10) and on (pipeline, stage) (rollout_running{site=\"$site\"} == 1) and on (pipeline, stage) (time() - push_time_seconds{job=\"rollout\",site=\"$site\"} < 1200))[1m:15s])) > bool 0) or 0 * max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}))) * on (host) group_left (vendor, manufacturer, model, project, rack) redfish_host_info{site=\"$site\",host=~\"$host\"}",
+     "expr": "(max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}) + on (host) (2 * (max by (host) (max_over_time((rollout_host_updating{site=\"$site\",host=~\"$host\"} == 1)[1m:15s])) > bool 0) or 0 * max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}))) * on (host) group_left (vendor, manufacturer, model, project, rack) redfish_host_info{site=\"$site\",host=~\"$host\"}",
      "legendFormat": "",
      "refId": "A",
      "instant": true,
@@ -845,7 +845,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}) + on (host) (2 * (max by (host) (max_over_time(((rollout_host_step{site=\"$site\",host=~\"$host\"} > 0 < 10) and on (pipeline, stage) (rollout_running{site=\"$site\"} == 1) and on (pipeline, stage) (time() - push_time_seconds{job=\"rollout\",site=\"$site\"} < 1200))[1m:15s])) > bool 0) or 0 * max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}))",
+     "expr": "max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}) + on (host) (2 * (max by (host) (max_over_time((rollout_host_updating{site=\"$site\",host=~\"$host\"} == 1)[1m:15s])) > bool 0) or 0 * max by (host) (redfish_up{site=\"$site\",host=~\"$host\"}))",
      "legendFormat": "{{host}}",
      "refId": "A",
      "instant": false,

@@ -1487,7 +1487,7 @@
     "uid": "loki"
    },
    "id": 43,
-   "description": "One host in time order, for correlation: what a rollout did to it (job rollout: each step and its state, from the run record) beside what the BMC said, its log entries (bmc-log, read every 5 min, stamped with their Created) and its pushed events (bmc-event). A pushed event usually shows again as a log entry: count from the panels above, not here.",
+   "description": "One host in time order, for correlation: what a rollout did to it (job rollout: each step and its state, as its pipeline recorded it) beside what the BMC said, its log entries (bmc-log, read every 5 min, stamped with their Created) and its pushed events (bmc-event). A pushed event usually shows again as a log entry: count from the panels above, not here.",
    "targets": [
     {
      "datasource": {

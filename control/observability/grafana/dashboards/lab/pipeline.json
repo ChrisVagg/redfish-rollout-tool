@@ -1,7 +1,7 @@
 {
  "uid": "lab-pipeline",
  "title": "Lab · Pipeline",
- "description": "A firmware rollout as rollout.py run reports it: the run, the verdict, host counts, gates and wave progress, every host's evidence step by step, checks and recovery, the decision log; then one host's events, the timeline and timing, errors",
+ "description": "A firmware pipeline as its report has it, from the state database and Loki: the run, the result, host counts, gates and wave progress, every host's evidence step by step, checks and recovery, the decision log; then one host's events, the timeline and timing, errors, the locks. Its workflow in Temporal's UI: the link above",
  "schemaVersion": 39,
  "editable": false,
  "time": {
@@ -23,6 +23,14 @@
    "asDropdown": false,
    "includeVars": false,
    "keepTime": true
+  },
+  {
+   "type": "link",
+   "title": "Temporal: this pipeline's workflow",
+   "icon": "external link",
+   "url": "http://127.0.0.1:8233/namespaces/rollout/workflows/${pipeline}",
+   "targetBlank": true,
+   "tooltip": "Its history step by step in the Temporal UI: activities, timers, approvals"
   }
  ],
  "panels": [
@@ -109,8 +117,8 @@
    "type": "stat",
    "title": "Scenario",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "gridPos": {
     "x": 12,
@@ -121,14 +129,14 @@
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
      "refId": "A",
-     "instant": true,
-     "range": false,
-     "legendFormat": "{{scenario}}",
-     "expr": "max by (scenario) (last_over_time(rollout_scenario{site=\"$site\",pipeline=\"$pipeline\"}[$__range]))"
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT coalesce(event->>'scenario', 'none') AS scenario FROM events\nWHERE pipeline = '$pipeline' AND host = '-' AND step = 'plan' AND state = 'saved'"
     }
    ],
    "fieldConfig": {
@@ -147,9 +155,9 @@
       "lastNotNull"
      ],
      "values": false,
-     "fields": ""
+     "fields": "/^scenario$/"
     },
-    "textMode": "name",
+    "textMode": "value",
     "colorMode": "none",
     "graphMode": "none",
     "justifyMode": "center",
@@ -166,20 +174,20 @@
    "type": "stat",
    "title": "Elapsed",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum(last_over_time(rollout_seconds{site=\"$site\",pipeline=\"$pipeline\"}[$__range]))",
-     "legendFormat": "",
      "refId": "A",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT extract(epoch FROM ended - started) AS seconds FROM pipeline_results WHERE pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
@@ -328,13 +336,21 @@
          "color": "#bb626d",
          "index": 2
         },
-        "CANCELLED": {
-         "color": "#d6a45a",
+        "REFUSED": {
+         "color": "#bb626d",
          "index": 3
         },
-        "INCOMPLETE": {
+        "CANCELLED": {
          "color": "#d6a45a",
          "index": 4
+        },
+        "AWAITING APPROVAL": {
+         "color": "#d6a45a",
+         "index": 5
+        },
+        "NOTHING TO DO": {
+         "color": "#a4adbc",
+         "index": 6
         }
        }
       }
@@ -383,7 +399,7 @@
      "url": "/d/lab-pipeline?${pipeline:queryparam}&from=now-30m&to=now&refresh=30s"
     }
    ],
-   "description": "From the state database's pipeline_results: how the pipeline's events say it ended, and for a stage started and not ended, whether its run's connection is still there. INCOMPLETE: it isn't, so the run died (kill -9, a lost login, its admin host down); its hosts keep their locks, see Locks below. The Pushgateway can't tell: it keeps a dead run's last push, running"
+   "description": "From the state database's pipeline_results: how the pipeline stands by its events. AWAITING APPROVAL: a stage waits for make approve. REFUSED: a stage didn't start (a lock held, a file or the inventory changed since the plan). Its workflow, step by step: the Temporal link above"
   },
   {
    "transparent": true,
@@ -475,31 +491,20 @@
    "type": "stat",
    "title": "Updated and verified",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"updated\"}[$__range])) or vector(0)",
-     "legendFormat": "updated",
      "refId": "A",
-     "instant": true,
-     "range": false
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
-     },
-     "expr": "max(last_over_time(rollout_planned_hosts{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) or sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\"}[$__range]))",
-     "legendFormat": "of planned",
-     "refId": "B",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT count(*) FILTER (WHERE state = 'updated') AS updated,\n  count(*) FILTER (WHERE wave IS NOT NULL) AS \"of planned\"\nFROM pipeline_hosts WHERE pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
@@ -548,31 +553,20 @@
    "type": "stat",
    "title": "Rolled back · failed",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"rolled_back\"}[$__range])) or vector(0)",
-     "legendFormat": "rolled back",
      "refId": "A",
-     "instant": true,
-     "range": false
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
-     },
-     "expr": "sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"failed\"}[$__range])) or vector(0)",
-     "legendFormat": "failed",
-     "refId": "B",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT count(*) FILTER (WHERE state = 'rolled_back') AS \"rolled back\",\n  count(*) FILTER (WHERE state = 'failed') AS failed\nFROM pipeline_hosts WHERE pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
@@ -621,31 +615,20 @@
    "type": "stat",
    "title": "Needs a person · blocked",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"needs_attention\"}[$__range])) or vector(0)",
-     "legendFormat": "needs attention",
      "refId": "A",
-     "instant": true,
-     "range": false
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
-     },
-     "expr": "sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"blocked\"}[$__range])) or vector(0)",
-     "legendFormat": "blocked",
-     "refId": "B",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT count(*) FILTER (WHERE state = 'needs_attention') AS \"needs attention\",\n  count(*) FILTER (WHERE state = 'blocked') AS blocked\nFROM pipeline_hosts WHERE pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
@@ -694,31 +677,20 @@
    "type": "stat",
    "title": "Running · not started",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"running\"}[$__range])) or vector(0)",
-     "legendFormat": "running",
      "refId": "A",
-     "instant": true,
-     "range": false
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
-     },
-     "expr": "(max(last_over_time(rollout_planned_hosts{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) - sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) or vector(0)) + (sum(last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\",state=\"untouched\"}[$__range])) or vector(0))",
-     "legendFormat": "not started",
-     "refId": "B",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT count(*) FILTER (WHERE state = 'running') AS running,\n  count(*) FILTER (WHERE state = 'untouched') AS \"not started\"\nFROM pipeline_hosts WHERE pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
@@ -767,20 +739,20 @@
    "type": "stat",
    "title": "Still drained",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum(last_over_time(rollout_hosts_drained{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) or vector(0)",
-     "legendFormat": "",
      "refId": "A",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT count(*) AS drained FROM (SELECT host FROM events WHERE pipeline = '$pipeline' AND host <> '-' GROUP BY host\n  HAVING bool_or(step = 'drain' AND state = 'done') AND NOT bool_or(step = 'undrain' AND state = 'done')) d"
     }
    ],
    "fieldConfig": {
@@ -1290,21 +1262,20 @@
    "type": "barchart",
    "title": "Wave progress",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "sum by (wave, state) (last_over_time(rollout_hosts{site=\"$site\",pipeline=\"$pipeline\"}[$__range])) > 0",
-     "legendFormat": "",
      "refId": "A",
-     "instant": true,
-     "range": false,
-     "format": "table"
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT wave, state, count(*) AS \"Value\" FROM pipeline_hosts\nWHERE pipeline = '$pipeline' AND wave IS NOT NULL GROUP BY wave, state"
     }
    ],
    "transformations": [
@@ -1506,15 +1477,14 @@
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "topk by (host) (1, last_over_time(rollout_host_info{site=\"$site\",pipeline=\"$pipeline\"}[$__range]))",
-     "legendFormat": "",
      "refId": "A",
-     "instant": true,
-     "range": false,
-     "format": "table"
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT h.host, h.wave, p.plan->'verdicts'->h.host->>'running' AS before,\n  (SELECT event->>'running' FROM events e WHERE e.pipeline = h.pipeline AND e.host = h.host AND e.step = 'done'\n   ORDER BY e.id DESC LIMIT 1) AS after\nFROM pipeline_hosts h JOIN plans p ON p.pipeline = h.pipeline WHERE h.pipeline = '$pipeline' AND h.wave IS NOT NULL"
     },
     {
      "datasource": {
@@ -2171,20 +2141,20 @@
    "type": "state-timeline",
    "title": "Every host, step by step",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "max by (host, wave) (rollout_host_step{site=\"$site\",pipeline=\"$pipeline\"})",
-     "legendFormat": "{{wave}} · {{host}}",
      "refId": "A",
-     "instant": false,
-     "range": true
+     "format": "time_series",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT at AS time, coalesce(wave, '-') || ' · ' || host AS metric, CASE\n  WHEN step = 'done' THEN CASE state WHEN 'updated' THEN 10 WHEN 'rolled_back' THEN 11 WHEN 'failed' THEN 12 ELSE 13 END\n  WHEN step = 'pre-flight' THEN CASE state WHEN 'block' THEN 14 WHEN 'skip' THEN 15 ELSE 1 END\n  WHEN step = 'drain' THEN 2 WHEN step = 'update' THEN 3 WHEN step = 'reset' THEN 4 WHEN step = 'post-check' THEN 5\n  WHEN step LIKE 'rollback%' THEN 6 WHEN step = 'undrain' THEN 7 END AS value\nFROM events WHERE pipeline = '$pipeline' AND host <> '-' AND stage <> 'plan' AND state <> 'task' AND step <> 'soak'\nORDER BY at, id"
     }
    ],
    "fieldConfig": {
@@ -2299,7 +2269,8 @@
     "y": 69,
     "w": 24,
     "h": 12
-   }
+   },
+   "description": "Each host's step from its events in the state database: the step it is in while it runs, then how it ended"
   },
   {
    "transparent": true,
@@ -2317,7 +2288,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "redfish_up{site=\"$site\"} and on (host) group by (host) (rollout_host_info{site=\"$site\",pipeline=\"$pipeline\"})",
+     "expr": "redfish_up{site=\"$site\",host=~\"$hosts\"}",
      "legendFormat": "{{host}}",
      "refId": "A",
      "instant": false,
@@ -2395,19 +2366,19 @@
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "max by (step) (last_over_time(rollout_step_seconds{site=\"$site\",pipeline=\"$pipeline\"}[$__range]))",
-     "legendFormat": "{{step}}",
      "refId": "A",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT e.step, max(extract(epoch FROM e.at - s.at)) AS seconds FROM events e\n  JOIN LATERAL (SELECT at FROM events s WHERE s.pipeline = e.pipeline AND s.host = e.host AND s.step = e.step\n                AND s.state = 'start' AND s.id < e.id ORDER BY s.id DESC LIMIT 1) s ON true\nWHERE e.pipeline = '$pipeline' AND e.host <> '-' AND e.state NOT IN ('start', 'task')\nGROUP BY e.step ORDER BY seconds DESC"
     }
    ],
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "id": 23,
    "options": {
@@ -2415,7 +2386,9 @@
     "reduceOptions": {
      "calcs": [
       "lastNotNull"
-     ]
+     ],
+     "values": true,
+     "fields": "/^seconds$/"
     },
     "displayMode": "basic",
     "namePlacement": "left",
@@ -2461,20 +2434,20 @@
    "type": "bargauge",
    "title": "Reset: seconds until each BMC answered again",
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "max by (host) (last_over_time(rollout_step_seconds{site=\"$site\",pipeline=\"$pipeline\",step=\"reset\"}[$__range]))",
-     "legendFormat": "{{host}}",
      "refId": "A",
-     "instant": true,
-     "range": false
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT e.host, extract(epoch FROM e.at - s.at) AS seconds FROM events e\n  JOIN LATERAL (SELECT at FROM events s WHERE s.pipeline = e.pipeline AND s.host = e.host AND s.step = e.step\n                AND s.state = 'start' AND s.id < e.id ORDER BY s.id DESC LIMIT 1) s ON true\nWHERE e.pipeline = '$pipeline' AND e.step = 'reset' AND e.state NOT IN ('start', 'task')\nORDER BY seconds DESC"
     }
    ],
    "fieldConfig": {
@@ -2509,7 +2482,9 @@
     "reduceOptions": {
      "calcs": [
       "lastNotNull"
-     ]
+     ],
+     "values": true,
+     "fields": "/^seconds$/"
     },
     "displayMode": "basic",
     "namePlacement": "left",
@@ -2786,40 +2761,22 @@
    "targets": [
     {
      "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
+      "type": "grafana-postgresql-datasource",
+      "uid": "state"
      },
-     "expr": "last_over_time(rollout_check_ok{site=\"$site\",pipeline=\"$pipeline\"}[$__range]) == 0",
-     "legendFormat": "",
      "refId": "A",
-     "instant": true,
-     "range": false,
-     "format": "table"
+     "format": "table",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT e.at AS time, e.host, e.step, c->>'check' AS check, c->>'resource' AS resource, c->>'detail' AS detail\nFROM events e CROSS JOIN LATERAL jsonb_array_elements(e.event->'checks') c\nWHERE e.pipeline = '$pipeline' AND e.step IN ('post-check', 'soak', 'rollback post-check') AND NOT (c->>'ok')::boolean\nORDER BY e.id"
     }
    ],
    "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
+    "type": "grafana-postgresql-datasource",
+    "uid": "state"
    },
    "id": 27,
-   "transformations": [
-    {
-     "id": "organize",
-     "options": {
-      "excludeByName": {
-       "Time": true,
-       "__name__": true,
-       "job": true,
-       "instance": true,
-       "site": true,
-       "pipeline": true,
-       "Value": true
-      },
-      "renameByName": {},
-      "indexByName": {}
-     }
-    }
-   ],
+   "transformations": [],
    "fieldConfig": {
     "defaults": {},
     "overrides": []
@@ -2845,7 +2802,7 @@
   },
   {
    "type": "table",
-   "title": "Locks: which pipeline holds which host, since when, and whether its run died",
+   "title": "Locks: which pipeline holds which host, and since when",
    "datasource": {
     "type": "grafana-postgresql-datasource",
     "uid": "state"
@@ -2860,7 +2817,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT l.host, l.pipeline, l.stage, CASE WHEN d.pipeline IS NOT NULL THEN 'died' END AS run, s.step, s.state,\n  l.since, extract(epoch FROM now() - l.since) AS held\nFROM host_locks l LEFT JOIN host_state s ON s.pipeline = l.pipeline AND s.host = l.host\n  LEFT JOIN dead_runs d ON d.pipeline = l.pipeline AND d.stage = l.stage\nWHERE l.site = '$site'\nORDER BY l.since"
+     "rawSql": "SELECT l.host, l.pipeline, l.stage, s.step, s.state, l.since,\n  extract(epoch FROM now() - l.since) AS held\nFROM host_locks l LEFT JOIN host_state s ON s.pipeline = l.pipeline AND s.host = l.host\nWHERE l.site = '$site'\nORDER BY l.since"
     }
    ],
    "fieldConfig": {
@@ -2922,38 +2879,6 @@
         "value": "s"
        }
       ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "run"
-      },
-      "properties": [
-       {
-        "id": "description",
-        "value": "died: the run holds the lock, recorded no end, and its connection to the state database is gone (kill -9, a lost login, its admin host down). Check the host, then make unlock"
-       },
-       {
-        "id": "mappings",
-        "value": [
-         {
-          "type": "value",
-          "options": {
-           "died": {
-            "color": "#bb626d",
-            "index": 0
-           }
-          }
-         }
-        ]
-       },
-       {
-        "id": "custom.cellOptions",
-        "value": {
-         "type": "color-text"
-        }
-       }
-      ]
      }
     ]
    },
@@ -3012,18 +2937,40 @@
     "label": "Host",
     "type": "query",
     "datasource": {
-     "type": "prometheus",
-     "uid": "prometheus"
+     "type": "grafana-postgresql-datasource",
+     "uid": "state"
     },
     "hide": 2,
     "refresh": 2,
-    "query": {
-     "query": "label_values(rollout_host_info{site=\"$site\",pipeline=\"$pipeline\"}, host)",
-     "refId": "host"
-    },
+    "query": "SELECT host FROM pipeline_hosts WHERE pipeline = '$pipeline' AND wave IS NOT NULL ORDER BY host",
     "sort": 1,
     "multi": false,
-    "includeAll": false
+    "includeAll": false,
+    "definition": "SELECT host FROM pipeline_hosts WHERE pipeline = '$pipeline' AND wave IS NOT NULL ORDER BY host"
+   },
+   {
+    "name": "hosts",
+    "label": "Hosts",
+    "type": "query",
+    "datasource": {
+     "type": "grafana-postgresql-datasource",
+     "uid": "state"
+    },
+    "hide": 2,
+    "refresh": 2,
+    "query": "SELECT host FROM pipeline_hosts WHERE pipeline = '$pipeline' AND wave IS NOT NULL ORDER BY host",
+    "definition": "SELECT host FROM pipeline_hosts WHERE pipeline = '$pipeline' AND wave IS NOT NULL ORDER BY host",
+    "sort": 1,
+    "multi": true,
+    "includeAll": true,
+    "current": {
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    }
    }
   ]
  },

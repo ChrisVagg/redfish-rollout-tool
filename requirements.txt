@@ -2,3 +2,4 @@ requests
 PyYAML
 rich
 psycopg[binary]
+temporalio==1.35.0

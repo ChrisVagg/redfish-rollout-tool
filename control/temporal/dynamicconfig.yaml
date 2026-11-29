@@ -1,0 +1,3 @@
+# Temporal's dynamic config (docker-compose.yaml, temporal): the server's defaults, nothing changed. A key goes here
+# when one needs changing, e.g. limit.blobSize.error, the size a workflow's input may have
+{}

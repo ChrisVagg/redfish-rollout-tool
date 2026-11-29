@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Bad firmware updates on the lab, to see what the rollout does with them: the pipeline for real, to the build the lab
-# doesn't run, with faults injected where real ones would show (rollout.py run --fault [HOST=]KIND). The script then
-# checks how each host ended. lab/policy.yaml plans a canary (127.1.0.1), then waves of 3, then 6.
+# doesn't run, with faults injected where real ones would show (pipeline.py start --fault [HOST=]KIND). The script
+# approves each stage as a person would, then checks how each host ended, from the pipeline's report. lab/policy.yaml
+# plans a canary (127.1.0.1), then waves of 3, then 6.
 #
 #   silent-fail   The BMC takes the image and reports Completed, but the firmware doesn't change: it got the running
 #                 version's package as the target's. Post-check fails, the rollback reinstalls the version before.
@@ -13,6 +14,8 @@
 #   no-return     The BMC isn't back within the reset timeout (45 s here; a boot takes about 3 min). The rollback
 #                 reinstalls the version before, but its reset times out too, so nothing is verified:
 #                 needs_attention, left for a person. The BMC comes back later, unverified.
+#   success       A good update, the control: no fault. Every gate passes and every host is updated, the fleet on
+#                 the build it didn't run.
 #   hybrid        Good and bad updates in one rollout: the canary passes its soak, then wave 1 has a good host and two
 #                 bad ones (bmc3 unhealthy, bmc4 rejected). Wave 1 is strict, so any failure halts: wave 2 (6 BMCs)
 #                 never starts, and the fleet is left on two builds for a person to look at.
@@ -25,18 +28,21 @@ export SITE=lab
 declare -A expect=(
   [silent-fail]="canary=rolled_back" [unhealthy]="canary=rolled_back" [rejected]="canary=failed"
   [bad-checksum]="canary=blocked" [no-return]="canary=needs_attention"
+  [success]="127.1.0.1=updated 127.1.0.2=updated 127.1.0.3=updated 127.1.0.4=updated 127.1.0.5=updated
+             127.1.0.6=updated 127.1.0.7=updated 127.1.0.8=updated 127.1.0.9=updated 127.1.0.10=updated"
   [hybrid]="127.1.0.1=updated 127.1.0.2=updated 127.1.0.3=rolled_back 127.1.0.4=failed
             127.1.0.5=untouched 127.1.0.6=untouched 127.1.0.7=untouched 127.1.0.8=untouched
             127.1.0.9=untouched 127.1.0.10=untouched")
 declare -A faults=(
   [silent-fail]="--fault silent-fail" [unhealthy]="--fault unhealthy" [rejected]="--fault rejected"
-  [no-return]="--fault no-return" [bad-checksum]=""
+  [no-return]="--fault no-return" [bad-checksum]="" [success]=""
   [hybrid]="--fault 127.1.0.3=unhealthy --fault 127.1.0.4=rejected")
 scenario=${1:-none}
 [ -n "${expect[$scenario]:-}" ] || { sed -n '2,/^#   make/p' "$0" | cut -c3-; exit 2; }  # the scenarios above
 shift
 : "${LAB_USERNAME:?the lab login: run it through make fault}" "${LAB_PASSWORD:?}"
 bmc=127.1.0.1  # every lab BMC runs the same build between scenarios: this one tells which
+py=${PY:-venv/bin/python}
 
 # What the lab runs now, and the catalog's other version: the target
 get() { curl -sfk -m 30 -u "$LAB_USERNAME:$LAB_PASSWORD" "https://$bmc$1"; }
@@ -62,26 +68,33 @@ fi
 
 printf '\n━━━ scenario %s: %s → %s%s ━━━\n' "$scenario" "$running" "$target" \
   "${faults[$scenario]:+ · ${faults[$scenario]}}"
+# The pipeline: started, then each stage approved once it waits for it, until it ends
+pipeline=pipeline-$(date -u +%Y%m%dT%H%M%SZ)
+report=lab/scenario/$pipeline.json
+result() { "$py" rollout.py report --pipeline "$pipeline" --save "$report" > /dev/null &&
+           python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["result"])' "$report"; }
 status=0
-YES=1 SCENARIO=$scenario RUN_ARGS="${faults[$scenario]}" ./pipeline.sh "Manager (BMC)" --baseline lab/scenario/baseline.yaml \
-  --images "$catalog" "$@" || status=$?
+# shellcheck disable=SC2086
+"$py" pipeline.py start "Manager (BMC)" --pipeline "$pipeline" --scenario "$scenario" \
+  --baseline lab/scenario/baseline.yaml --images "$catalog" ${faults[$scenario]} "$@" || status=$?
+while [ "$status" -eq 0 ] && [ "$(result)" = "awaiting approval" ]; do
+  "$py" pipeline.py approve --pipeline "$pipeline" || status=$?
+done
+result > /dev/null
 
-# How each host ended: its done event; blocked or skipped at pre-flight; untouched when the run never reached it
-out=$(ls -d lab/runs/pipeline-*/ | tail -1)  # the directory: its records are pipeline-<time>-<stage>.jsonl beside it
-out=${out%/}
-echo "$scenario" > "$out/scenario.txt"
-canary=$(python3 -c 'import json, sys; print(*json.load(open(sys.argv[1]))["waves"].get("canary", ["-"])[:1])' \
-  "$out/plan.json")
+# How each host ended, from the report: in its wave, or left out by the plan; untouched when the run never reached it
+canary=$(python3 -c 'import json, sys
+w = [d for w in json.load(open(sys.argv[1]))["waves"] if w["name"] == "canary" for d in w["hosts"]]
+print(w[0]["host"] if w else "-")' "$report")
 ended() {
-  local events state
-  [ -f "$out/records.txt" ] || { echo blocked; return; }
-  events=$(xargs grep -hF "\"host\": \"$1\"" < "$out/records.txt" || true)
-  state() { grep -F "\"step\": \"$1\"" <<< "$events" | sed -n 's/.*"state": "\([^"]*\)".*/\1/p' | tail -1; }
-  if [ -n "$(state done)" ]; then state done
-  elif [ -n "$(state pre-flight)" ]; then echo "$(state pre-flight)" | sed 's/^block$/blocked/; s/^skip$/skipped/'
-  else echo untouched; fi
+  python3 -c 'import json, sys
+doc = json.load(open(sys.argv[1]))
+hosts = {d["host"]: d["state"] for d in [*(d for w in doc["waves"] for d in w["hosts"]), *doc["left_out"]]}
+print(hosts.get(sys.argv[2]) or ("blocked" if doc["result"] == "blocked" else "untouched"))' "$report" "$1"
 }
-ok=$([ "$status" -ne 0 ] && echo yes || echo no)
+# a bad update stops the pipeline at a gate, exit 1; success runs it to its end, exit 0
+if [ "$scenario" = success ]; then ok=$([ "$status" -eq 0 ] && echo yes || echo no)
+else ok=$([ "$status" -ne 0 ] && echo yes || echo no); fi
 printf '\n'
 for pair in ${expect[$scenario]}; do
   host=${pair%=*} want=${pair#*=}
@@ -103,8 +116,8 @@ done
 # A host left for a person keeps its lock in the state database: the next pipeline that needs it stops
 [ "$scenario" = no-return ] && echo "$canary keeps its lock, left for a person: make unlock HOST=$canary once it answers"
 if [ "$ok" = yes ]; then
-  printf '✓ scenario %s: every host ended as expected and the pipeline stopped at its gate (exit %s)\n' \
-    "$scenario" "$status"
+  printf '✓ scenario %s: every host ended as expected and the pipeline %s (exit %s): %s\n' "$scenario" \
+    "$([ "$scenario" = success ] && echo 'passed every gate' || echo 'stopped at its gate')" "$status" "$pipeline"
 else
   printf '✗ scenario %s: not as expected (pipeline exit %s)\n' "$scenario" "$status"
   exit 1

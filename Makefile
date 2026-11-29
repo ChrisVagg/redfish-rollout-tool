@@ -1,8 +1,12 @@
 # Redfish firmware tooling: `make` lists every target. The parts:
 #   poller.py       reads the resources each BMC's Redfish service exposes: health, firmware, inventory, telemetry
-#   rollout.py      updates firmware: pre-flight, a canary, then waves, each after a gate (pipeline.sh runs the stages)
-#   control/        the control plane, one per fleet: NetBox, the state database, the approved store, observability
-#   site/           a site, one per site: the exporter, a Prometheus agent, the image cache; it connects out only
+#   rollout.py      plans firmware updates (pre-flight, a canary, then waves) and a host's steps; reports pipelines
+#   workflow.py     a pipeline as a Temporal workflow: plan, approval, canary, approval, waves, each after a gate
+#   pipeline.py     its activities, the site's worker, and start, approve, cancel
+#   control/        the control plane, one per fleet: NetBox, the state database, Temporal, the approved store,
+#                   observability
+#   site/           a site, one per site: the exporter, a Prometheus agent, the image cache, the rollout worker; it
+#                   connects out only
 #   lab/            the lab's hardware: 10 emulated OpenBMC BMCs, QEMU in Docker, the only BMCs the rollout updates
 # Every target runs on the lab unless SITE=prod: the real fleet in prod/, read-only.
 
@@ -15,28 +19,35 @@ SITE_STACK = docker compose -p redfish-site-$(SITE) -f site/docker-compose.yaml
 LAB       := docker compose -f lab/docker-compose.yaml
 # a service's read-only NetBox token, from control/netbox/.tokens.env: $(call token,POLLER), EXPORTER or ROLLOUT
 token      = NETBOX_TOKEN=$$(sed -n 's/^NETBOX_TOKEN_$(1)=//p' control/netbox/.tokens.env 2>/dev/null)
-# the rollout state database, where an update locks its hosts and adds its events, as the account redfish_rollout_sa
+# the rollout state database, where a pipeline keeps its plan, locks its hosts and adds its events, as the account
+# redfish_rollout_sa
 DB         = STATE_DB=postgresql://redfish_rollout_sa:$$(sed -n 's/^REDFISH_ROLLOUT_SA_PASSWORD=//p' control/state/.state.env \
              2>/dev/null)@127.0.0.1:5432/rollout
 # Grafana's read-only account on it
 STATE_RO   = STATE_GRAFANA_PASSWORD=$$(sed -n 's/^GRAFANA_PASSWORD=//p' control/state/.state.env 2>/dev/null)
+# the rollout worker's NetBox token, the rollout's, beside the exporter's
+ROLLOUT_TOKEN = ROLLOUT_NETBOX_TOKEN=$$(sed -n 's/^NETBOX_TOKEN_ROLLOUT=//p' control/netbox/.tokens.env 2>/dev/null)
+# Temporal's CLI, from its admin tools' image, on the control plane's network
+TEMPORAL_CLI = $(CONTROL) run --rm --no-deps -T --entrypoint temporal temporal-schema --address temporal:7233
 # the firmware dry-run and update work on
 FIRMWARE   = $(or $(COMPONENT),Manager (BMC))
 
 ifeq ($(SITE),lab)
-  # OpenBMC's public default account; the rollout pushes its metrics to the Pushgateway and its events to Loki
-  ENV       := SITE=lab LAB_USERNAME=root LAB_PASSWORD=0penBmc PUSHGATEWAY=http://127.0.0.1:9091 \
-               LOKI=http://127.0.0.1:3100 IMAGE_CACHE=https://127.0.0.1:8443 $(DB)
+  # OpenBMC's public default account; the rollout worker sends its events to Loki
+  ENV       := SITE=lab LAB_USERNAME=root LAB_PASSWORD=0penBmc LOKI=http://127.0.0.1:3100 \
+               IMAGE_CACHE=https://127.0.0.1:8443 $(DB)
   # pre-flight can't put OpenBMC versions in order, so the lab allows either direction
   PLAN_ARGS := --allow-downgrade
-  # the lab site: its exporter on :9101, its Prometheus agent on :9201, and the image cache, as it updates firmware
-  SITE_ENV  := EXPORTER_PORT=9101 INTERVAL=10 AGENT_PORT=9201 COMPOSE_PROFILES=cache,events EVENT_PORT=8088
+  # the lab site: its exporter on :9101, its Prometheus agent on :9201, its rollout worker's metrics on :9301, and the
+  # image cache, as it updates firmware
+  SITE_ENV  := EXPORTER_PORT=9101 INTERVAL=10 AGENT_PORT=9201 WORKER_PORT=9301 COMPOSE_PROFILES=cache,events,rollout \
+               EVENT_PORT=8088
 else ifeq ($(SITE),prod)
   # the BMC accounts, from prod/.env
   ENV       := set -a; [ ! -f prod/.env ] || . prod/.env; set +a; SITE=prod
-  # the production site: its exporter on :9102, its Prometheus agent on :9202, its BMCs' logs to Loki; no cache, as
-  # it is only read
-  SITE_ENV  := EXPORTER_PORT=9102 INTERVAL=30 AGENT_PORT=9202 LOKI=http://127.0.0.1:3100
+  # the production site: its exporter on :9102, its Prometheus agent on :9202, its BMCs' logs to Loki; no cache and
+  # no rollout worker, as it is only read
+  SITE_ENV  := EXPORTER_PORT=9102 INTERVAL=30 AGENT_PORT=9202 LOKI=http://127.0.0.1:3100 WORKER_PORT=9302
 else
   $(error SITE is lab or prod, not "$(SITE)")
 endif
@@ -48,30 +59,33 @@ Every target runs on the lab unless SITE=prod: the real fleet in prod/, which is
 
 Setup
   make setup               create venv/ and install requirements.txt
-  make test                the rollout's decisions on recorded Redfish data, in about a second, no BMC needed; the
-                           host locks' test needs the state database, else it's skipped
+  make test                the rollout's decisions on recorded Redfish data, in seconds, no BMC needed; the
+                           pipeline's workflow in Temporal's test server (downloaded once, about 30 MB); the
+                           state database's tests need it, else they're skipped
   make mutations           break each safety rule of the tools, in a copy: each break must fail a test
   make catalog-test        the firmware catalog's sync in NetBox itself, from a throwaway git repository; everything it
                            does is rolled back. Needs make control-up
 
 Control plane: one per fleet, every port on 127.0.0.1; the sites connect to it, never it to them
   make control-up          start NetBox (http://127.0.0.1:8000, admin's password: control/netbox/.netbox.env), the state
-                           database (127.0.0.1:5432; its passwords: control/state/.state.env), the approved store,
-                           Prometheus, the Pushgateway, Loki and Grafana (http://127.0.0.1:3000, account:
+                           database (127.0.0.1:5432; its passwords: control/state/.state.env), Temporal
+                           (127.0.0.1:7233, its UI http://127.0.0.1:8233, no write actions), the approved store,
+                           Prometheus, Loki and Grafana (http://127.0.0.1:3000, account:
                            control/observability/grafana/.grafana.env). NetBox's worker pulls the committed firmware
                            catalog from git every minute. Give NetBox the services' read-only accounts
                            (tokens: control/netbox/.tokens.env) and, when it has none, the lab's ten BMCs; ingest
                            OpenBMC's two newest builds into the store when the catalog is missing (download; check
                            them in a sandbox with no network; upload)
   make control-down        stop it; its data stays in volumes
-  make state               every host's lock, then each host's latest state
+  make state               every host's lock, then each host's latest state, then each pipeline's result
   make unlock HOST=...     give back a host's lock once a person checked it; several: HOST="a b"
 
 Site: one per site, SITE=lab (the default) or prod; every connection goes out, to the control plane
   make site-up             start its exporter and Prometheus agent, which pushes to the control plane's Prometheus,
                            the exporter its BMCs' new log entries to Loki every 5 min; on the lab also its HTTPS image
-                           cache on :8443 and its event receiver (Vector) on :8088, which writes the BMCs' events to Loki
-  make site-logs           follow its exporter's and agent's logs
+                           cache on :8443, its event receiver (Vector) on :8088, which writes the BMCs' events to Loki,
+                           and its rollout worker, which runs the lab's pipelines: the only one that updates a BMC
+  make site-logs           follow its exporter's, agent's and rollout worker's logs
   make site-down           stop it
 
 Lab: 10 emulated OpenBMC BMCs, QEMU in Docker, on 127.1.0.1-10
@@ -94,23 +108,27 @@ Poller: reads every BMC's Redfish resources, never writes
   make detail HOST=...     everything about one host
   make views               every view into <site>/reports/ as HTML and JSON
 
-Rollout: firmware updates, a canary first, then waves, each after a gate
+Rollout: firmware updates as a pipeline, a Temporal workflow: plan, approval, canary, approval, waves
   make plan                pre-flight, read-only: per host, what it can update and how (COMPONENT for its waves)
-  make dry-run             plan, canary and wave previews; no firmware changes
-  make update              the real update, once make test passes: the lab only
-  make report              the latest pipeline's report: the verdict, then every host (HOST=... for its steps)
-  make watch               follow a running update from a second terminal
-  make cancel              stop the running update before its next wave: the wave under way finishes, no host is
-                           left mid-flash, and the locks go back (PIPELINE=pipeline-... for another than the newest)
-  make fault SCENARIO=...  a bad update on the lab: silent-fail, unhealthy, rejected, bad-checksum, no-return, hybrid
+  make dry-run             the plan of COMPONENT and what each host would get; no firmware changes
+  make update              start a pipeline, once make test passes, the lab only: the plan in the lab's worker, then
+                           it waits for an approval; it follows the pipeline and shows its report
+  make approve             start the stage that waits: the canary, then the waves once the canary passed
+  make report              the newest pipeline's report: the verdict, then every host (HOST=... for its steps)
+  make watch               follow a running pipeline from a second terminal; or the Temporal UI, step by step
+  make cancel              stop the running pipeline before its next wave: the wave under way finishes, no host is
+                           left mid-flash, and the locks go back
+  make fault SCENARIO=...  a bad update on the lab: silent-fail, unhealthy, rejected, bad-checksum, no-return, hybrid;
+                           success, a good one, the control
 
 COMPONENT is the firmware row to plan or update; dry-run and update take "Manager (BMC)" without it.
+PIPELINE=pipeline-... names another pipeline than the newest for approve, report and cancel.
 ARGS passes more options to the command, e.g. make health ARGS="--html health.html".
-ROLLOUT_ACTOR names who plans, updates or cancels, in the plan, the run record and the report; without it, the account
+ROLLOUT_ACTOR names who plans, approves or cancels, in the plan, the events and the report; without it, the account
 and host make runs as.
 
-First run: make setup lab-up, then make dry-run, make update, make report. make site-up SITE=prod reads the real
-fleet into Grafana's Prod folder.
+First run: make setup lab-up, then make dry-run, make update, make approve twice (the canary, then the waves).
+make site-up SITE=prod reads the real fleet into Grafana's Prod folder.
 To roll the lab back, swap the commented line in control/catalog/lab/baseline.yaml and run make update again.
 endef
 export HELP
@@ -118,7 +136,8 @@ export HELP
 .DEFAULT_GOAL := help
 .DELETE_ON_ERROR:
 .PHONY: help setup test mutations catalog-test control-up control-down state unlock site-up site-logs site-down lab-up lab-down \
-        lab-reset lab-clean subscribe collect $(VIEWS) oem detail views plan dry-run update report watch cancel fault
+        lab-reset lab-clean subscribe collect $(VIEWS) oem detail views plan dry-run update approve report watch cancel \
+        fault
 
 help:
 	@printf '%s\n' "$$HELP"
@@ -148,11 +167,13 @@ catalog-test:
 # in the sandbox, with no network, and lists what passed, promote-store-fw-package.sh uploads what it listed. The
 # sandbox's image is built first, as a build inside run would print onto the list. Every package the catalog names must
 # then be in the store: a store that just started answers before its volumes are registered, so each read is retried
-# for 30 s
+# for 30 s. Temporal's namespace, rollout, made once: a closed workflow's history kept 30 days, as Loki keeps events
 control-up: control/netbox/.netbox.env control/netbox/.tokens.env control/state/.state.env \
-            control/observability/grafana/.grafana.env
+            control/temporal/.temporal.env control/observability/grafana/.grafana.env
 	python3 control/observability/grafana/prod_dashboards.py
-	$(STATE_RO) $(CONTROL) up --detach --wait
+	$(STATE_RO) $(CONTROL) up --detach --wait --remove-orphans
+	@$(TEMPORAL_CLI) operator namespace describe --namespace rollout > /dev/null 2>&1 || \
+	  $(TEMPORAL_CLI) operator namespace create --namespace rollout --retention 30d
 	$(CONTROL) exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell --no-startup --no-imports \
 	  --interface python < control/netbox/seed.py
 	[ -f control/catalog/lab/images.yaml ] && [ -f control/catalog/lab/baseline.yaml ] && [ -f lab/bmc.mtd ] || \
@@ -172,7 +193,8 @@ control-down:
 state:
 	@$(CONTROL) exec -T state-postgres psql -U rollout -d rollout -c 'SELECT * FROM host_locks ORDER BY host' \
 	  -c "SELECT DISTINCT ON (host) host, pipeline, stage, wave, step, state, at, left(detail, 80) AS detail \
-	      FROM host_state ORDER BY host, at DESC" -c 'SELECT * FROM dead_runs ORDER BY since'
+	      FROM host_state ORDER BY host, at DESC" \
+	  -c 'SELECT pipeline, result, started, ended FROM pipeline_results ORDER BY pipeline DESC LIMIT 10'
 
 # A person checked the host: its lock goes, whichever pipeline held it
 unlock:
@@ -183,13 +205,15 @@ unlock:
 # ---- Site ----
 # The site's exporter and agent, and on the lab the image cache; SITE_ENV sets each site's ports
 site-up: $(if $(filter lab,$(SITE)),lab/cache/tls.crt site/.events.env)
-	$(ENV) $(SITE_ENV) $(call token,EXPORTER) $(SITE_STACK) up --detach --build --wait --remove-orphans
+	$(ENV) $(DB) $(SITE_ENV) $(call token,EXPORTER) $(ROLLOUT_TOKEN) $(SITE_STACK) up --detach --build --wait \
+	  --remove-orphans
 
 site-logs:
-	$(ENV) $(SITE_ENV) $(SITE_STACK) logs --follow exporter prometheus-site-agent
+	$(ENV) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) logs --follow exporter prometheus-site-agent \
+	  $(if $(filter lab,$(SITE)),rollout-worker)
 
 site-down:
-	$(ENV) $(SITE_ENV) $(SITE_STACK) down
+	$(ENV) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) down
 
 # ---- Lab ----
 # The BMCs boot from the older build's bmc.mtd, which the control plane's ingest writes
@@ -247,25 +271,27 @@ plan:
 	  $(if $(HOST),--hosts $(HOST)) $(ARGS)
 
 dry-run:
-	$(ENV) $(call token,ROLLOUT) YES= ./pipeline.sh "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
+	$(ENV) $(call token,ROLLOUT) $(PY) rollout.py plan "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
 
+# The pipeline runs in the lab's rollout worker (make site-up), which reads the plan's files from this repository
 update: test
 	$(LAB_ONLY)
-	$(ENV) $(call token,ROLLOUT) YES=1 ./pipeline.sh "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
+	$(ENV) $(PY) pipeline.py start "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
+
+approve:
+	$(LAB_ONLY)
+	$(ENV) $(PY) pipeline.py approve $(if $(PIPELINE),--pipeline $(PIPELINE)) $(ARGS)
 
 report:
-	$(ENV) $(PY) rollout.py report $(if $(HOST),--host $(HOST)) $(ARGS)
+	$(ENV) $(DB) $(PY) rollout.py report $(if $(PIPELINE),--pipeline $(PIPELINE)) $(if $(HOST),--host $(HOST)) $(ARGS)
 
 watch:
-	watch -c -n 5 "SITE=$(SITE) COLUMNS=$(WIDTH) FORCE_COLOR=1 $(PY) rollout.py report"
+	$(ENV) $(DB) watch -c -n 5 "COLUMNS=$(WIDTH) FORCE_COLOR=1 $(PY) rollout.py report"
 
-# A person stops a pipeline: <pipeline>/cancel, with who and when, which rollout.py checks before each wave and during a
-# soak. The wave under way finishes first: a host is never stopped mid-flash
+# A person stops a pipeline: a signal to its workflow, with who, which it checks before each wave and during a soak.
+# The wave under way finishes first: a host is never stopped mid-flash
 cancel:
-	@p=$(SITE)/runs/$${PIPELINE:-$$(ls -d $(SITE)/runs/pipeline-*/ 2>/dev/null | sort | tail -1 | xargs -r basename)}; \
-	  [ -d "$$p" ] && [ "$$p" != "$(SITE)/runs/" ] || { echo "no pipeline in $(SITE)/runs/ to cancel"; exit 1; }; \
-	  echo "$${ROLLOUT_ACTOR:-$${SUDO_USER:-$$(whoami)}@$$(hostname)} at $$(date -u +%FT%TZ)" > "$$p/cancel"; \
-	  echo "Cancel requested: $$p stops before its next wave"
+	$(ENV) $(PY) pipeline.py cancel $(if $(PIPELINE),--pipeline $(PIPELINE))
 
 # Each lab BMC's EventService to the lab site's event receiver, at the address the BMCs reach the host on: their
 # network's gateway
@@ -277,8 +303,8 @@ subscribe: site/.events.env
 
 fault:
 	$(LAB_ONLY)
-	$(if $(SCENARIO),,$(error set SCENARIO: silent-fail, unhealthy, rejected, bad-checksum, no-return or hybrid))
-	$(ENV) $(call token,ROLLOUT) ./lab/scenario.sh "$(SCENARIO)" $(PLAN_ARGS) $(ARGS)
+	$(if $(SCENARIO),,$(error set SCENARIO: silent-fail, unhealthy, rejected, bad-checksum, no-return, hybrid or success))
+	$(ENV) ./lab/scenario.sh "$(SCENARIO)" $(PLAN_ARGS) $(ARGS)
 
 # ---- The control plane's secrets ----
 # Grafana's admin account is yours to choose: make doesn't make it
@@ -308,6 +334,13 @@ control/netbox/.tokens.env:
 site/.events.env:
 	@umask 077; python3 -c 'import secrets; print(f"EVENT_USERNAME=bmc-events\nEVENT_PASSWORD={secrets.token_urlsafe(24)}")' > $@
 	@echo "Made $@: the event receiver's credentials"
+
+# Temporal's own database password, random and made once: never shown, read from the file. Under the three names the
+# database, the server and its schema tool read
+control/temporal/.temporal.env:
+	@umask 077; python3 -c 'import secrets; p = secrets.token_urlsafe(24); \
+	print(f"POSTGRES_PASSWORD={p}\nPOSTGRES_PWD={p}\nSQL_PASSWORD={p}")' > $@
+	@echo "Made $@: Temporal's database password"
 
 control/state/.state.env:
 	@umask 077; python3 -c 'import secrets; \

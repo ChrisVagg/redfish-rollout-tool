@@ -9,9 +9,9 @@ automatic rollback. Standard Redfish only, no vendor Oem code: one code path for
 | **Lab** | 10 emulated OpenBMC BMCs (GB200 NVL build, QEMU in Docker), a signature-checking image ingest, an image store and an HTTPS image cache | every update, rollback and fault scenario |
 | **Production** | ASUS, Dell, HPE, Gigabyte and Supermicro servers, 7 hardware models | read-only: inventory, telemetry, BMC logs, plans, dry runs |
 
-Writes have three gates: `make update` refuses `SITE=prod`, `rollout.py run` needs `--yes`, and it only touches hosts
-tagged `writable` in NetBox. A production host is tagged only for its change window, and its run goes through
-`pipeline.sh` from an admin host (Before enabling writes).
+Writes have three gates: `make update` refuses `SITE=prod`, each stage waits for a person's approval (`make approve`),
+and a stage only touches hosts tagged `writable` in NetBox. A production host is tagged only for its change window,
+and its pipeline runs in prod's rollout worker, started for the window (Before enabling writes).
 
 ![The rollout: plan, canary and waves on the ten lab BMCs, step by step](docs/lab-rollout.svg)
 
@@ -26,15 +26,16 @@ tagged `writable` in NetBox. A production host is tagged only for its change win
 | Concern | How it is handled |
 |---|---|
 | Blast radius | a canary per hardware model, then waves that grow (prod: 5 %, 25 %, 100 %), spread across racks (`max_per_rack`) |
-| Gates | the canary and the first wave halt on any failure; a later wave halts when more than `failure_rate` of its own hosts fail (prod: 2 %), and starts no more hosts once it can't pass; the waves start only after the canary passed; a soak re-runs the post-check before the next wave |
+| Gates | the canary and the first wave halt on any failure; a later wave halts when more than `failure_rate` of its own hosts fail (prod: 2 %), and starts no more hosts once it can't pass; a soak re-runs the post-check before the next wave |
+| Orchestration | one Temporal workflow per pipeline, run by the site's worker: a person approves the canary, then the waves once the canary passed; the soak is a durable timer; a pipeline outlives a restart of its worker or of Temporal; a host whose worker was lost mid-update is never re-run blindly, it ends `needs_attention` |
 | Post-update health | the target version runs, System and Manager health is no worse than before, no new failed Task or Job |
 | Rollback | reinstall the version that ran before, reset, verify again; a host that can't be recovered stays drained and locked as `needs_attention` |
 | Image integrity | signatures checked against a pinned key in a sandbox with no network, at ingest; sha256 checked against the catalog by the agent before every push |
-| Change control | `plan.json` freezes the inputs (file sha256s, NetBox entries, each BMC's identity); later stages refuse anything that changed. Baseline and catalog are YAML in git; NetBox shows a read-only copy |
+| Change control | the plan, saved in the state database, freezes the inputs (file sha256s, NetBox entries, each BMC's identity); a stage refuses to start when anything changed. Baseline and catalog are YAML in git; NetBox shows a read-only copy |
 | Concurrency | one PostgreSQL lock per host, taken all-or-nothing per stage; locks never expire, a person releases them |
-| Audit | a run record per stage, written before and after every step; an append-only events table; `report.json` with who planned, approved and ran it |
-| Observability | an exporter per site → Prometheus; rollout events, BMC `LogService` entries and, on the lab, the BMCs' pushed events (`EventService` → Vector) → Loki; Grafana per site |
-| Tests | 40 unit tests on recorded Redfish data, 65 mutation cases, 6 fault-injection scenarios on the lab |
+| Audit | every step written before and after it runs, to an append-only events table; the workflow's history in Temporal; a report with who planned it, approved each stage and started it |
+| Observability | an exporter per site → Prometheus; rollout events, BMC `LogService` entries and, on the lab, the BMCs' pushed events (`EventService` → Vector) → Loki; pipelines from the state database; Grafana per site; Temporal's UI, its write actions hidden |
+| Tests | 42 unit tests on recorded Redfish data, the workflow in Temporal's test server; 74 mutation cases; 6 fault-injection scenarios and a good update on the lab |
 
 ## Quick start
 
@@ -51,15 +52,16 @@ make setup        # venv
 make test         # unit tests, no BMC needed
 make lab-up       # control plane, lab site, OpenBMC's two newest builds, 10 BMCs and their event subscriptions (~10 min)
 make collect      # read every BMC; then make health, make firmware, ...
-make dry-run      # planning of the rollout - read only
-make update       # update
-make report       # the latest pipeline's report
+make dry-run      # the plan and what each host would get - read only
+make update       # start a pipeline: the plan in the lab's worker, then it waits for an approval
+make approve      # the canary; again once it passed, for the waves
+make report       # the newest pipeline's report
 make fault SCENARIO=hybrid   # different scenarios for pipelines
 make lab-reset    # stop the services and clear the volumes
 ```
 
-Grafana: http://127.0.0.1:3000. NetBox: http://127.0.0.1:8000. `make help` lists every target. `SITE=prod` reads
-the real fleet; `make update` and `make fault` refuse it. To roll the lab back, swap the commented line in
+Grafana: http://127.0.0.1:3000. NetBox: http://127.0.0.1:8000. Temporal's UI: http://127.0.0.1:8233. `make help`
+lists every target. `SITE=prod` reads the real fleet; `make update` and `make fault` refuse it. To roll the lab back, swap the commented line in
 `control/catalog/lab/baseline.yaml` and run `make update` again.
 
 ## Architecture
@@ -71,8 +73,8 @@ Three parts, one Compose file each, laid out as distributed systems. In the lab 
 
 | Part | Runs | Connects to |
 |---|---|---|
-| **Control plane**, one per fleet: [control/](control/docker-compose.yaml) | image ingest and approved store (SeaweedFS), NetBox, the firmware catalog (YAML file in git), the state database (PostgreSQL), Prometheus, Pushgateway, Loki, Grafana | - |
-| **Site**, one per site: [site/](site/docker-compose.yaml) | the exporter, a Prometheus agent (writes to Prometheus control instance), the HTTPS image cache (nginx), the event receiver (Vector, the lab); `rollout.py run` as the site agent | control plane; the BMCs post their events to it |
+| **Control plane**, one per fleet: [control/](control/docker-compose.yaml) | image ingest and approved store (SeaweedFS), NetBox, the firmware catalog (YAML file in git), the state database (PostgreSQL), Temporal (its server, its own PostgreSQL, its UI), Prometheus, Loki, Grafana | - |
+| **Site**, one per site: [site/](site/docker-compose.yaml) | the exporter, a Prometheus agent (writes to Prometheus control instance), the HTTPS image cache (nginx), the event receiver (Vector, the lab), the rollout worker (`pipeline.py worker`, the lab: the only one that writes to a BMC) | control plane; the BMCs post their events to it |
 | **Lab hardware**: [lab/](lab/docker-compose.yaml) | ten emulated BMCs | |
 
 **A lab BMC** is a container running OpenBMC's `qemu-system-arm` with the `gb200nvl-bmc` machine: a full emulation of
@@ -88,24 +90,21 @@ to avoid CPU starvation with healthchecks per BMC.
 
 | Store | Written by | What | Kept |
 |---|---|---|---|
-| Prometheus | the exporter, through the site's agent | every reading and threshold, health, firmware versions, links, BMCs answering | 30 days |
-| Pushgateway → Prometheus | `rollout.py run`, after every event | hosts per wave and state, versions, step durations, post-check results, gates | until restart; 30 days in Prometheus |
-| Loki | `rollout.py`; the exporter; Vector | every rollout event, with its detail; each BMC's `LogService` entries; the lab BMCs' pushed events | 30 days |
-| PostgreSQL | `rollout.py run --yes`; a plan that blocks every host | `host_locks`; `events`, append-only; the views `host_state` (each host's latest state), `pipeline_results` (how each pipeline ended, or that it runs) and `dead_runs` | until deleted |
-| `<site>/runs/` | `rollout.py` | `plan.json`, the run records (`.jsonl`), `report.json` and `report.html` | local files |
-
-The Pushgateway is a lab shortcut: `rollout.py run` is a short-lived command. In production the rollout runs as
-long-lived services that serve their own `/metrics`.
+| Prometheus | the exporter and the rollout worker, through the site's agent; Temporal | every reading and threshold, health, firmware versions, links, BMCs answering; `rollout_host_updating{host}`, 1 while a host's update runs; Temporal's own metrics | 30 days |
+| Loki | the rollout worker; the exporter; Vector | every rollout event, with its detail; each BMC's `LogService` entries; the lab BMCs' pushed events | 30 days |
+| PostgreSQL, the state database | the rollout worker | `plans`, each pipeline's; `events`, append-only, the record its report is made from; `host_locks`; the views `host_state` (each host's latest state), `pipeline_hosts` (every planned host's state) and `pipeline_results` (how each pipeline stands) | until deleted |
+| Temporal | its server | where each pipeline's workflow is: its stage, timers, approvals, a cancel; each host's activity with its outcome | 30 days after it closes |
 
 **What each path takes from the BMC.** Only two processes talk to a BMC: the exporter, read-only and always, and
-`rollout.py`, which reads and writes during a rollout. The BMC itself pushes to Vector. Prometheus, its agent, the
-Pushgateway and Loki never touch a BMC.
+the rollout worker, which reads and writes during a pipeline (and `make plan`, which reads). The BMC itself pushes to
+Vector. Prometheus, its agent, Loki and Temporal never touch a BMC.
 
 ```
 BMC ──GET whole tree · 10 s lab, 30 s prod──▶ exporter ──/metrics──▶ agent ──remote write──▶ Prometheus
 BMC ──GET LogService entries · 5 min────────▶ exporter ──────────────push──────────────────▶ Loki {job="bmc-log"}
-BMC ◀─GET + POST · during a rollout────────── rollout.py ──PUT──▶ Pushgateway ◀─scrape 5 s── Prometheus
-                                              rollout.py ───────────────push───────────────▶ Loki {job="rollout"}
+BMC ◀─GET + POST · during a pipeline──────── rollout worker ──────────INSERT───────────────▶ state database
+                                              rollout worker ─────────push────────────────▶ Loki {job="rollout"}
+                                              rollout worker ◀──────poll tasks────────────── Temporal
 BMC ──POST each event · as it happens───────▶ Vector ────────────────push──────────────────▶ Loki {job="bmc-event"}
 ```
 
@@ -113,7 +112,7 @@ BMC ──POST each event · as it happens───────▶ Vector ──
 |---|---|---|
 | exporter → agent → Prometheus | GET the whole tree but logs, sessions, accounts, certificates, registries: `Status` (health), `Sensor`, `Thermal`, `Power` (readings, thresholds), `SoftwareInventory` and `UpdateService` (version, `Updateable`, push/pull, A/B bank, apply time), `EthernetInterface` and `Port`, `ComponentIntegrity`, `ManagerDiagnosticData` | numbers over time: `redfish_*` |
 | exporter → Loki | GET each `LogService` of the systems, managers and chassis, and `JobService.Log`: its new `Entries`, its `DateTime` (the BMC's clock) and `MaxNumberOfRecords` | a line per entry; each log's size and the clock's skew go to Prometheus |
-| `rollout.py` → Pushgateway → Prometheus, and → Loki | a live read of 10-30 GETs per host (systems, managers and their health and identity, `UpdateService`, the firmware inventory, Tasks, Jobs, `ComponentIntegrity`, the reset ActionInfo); then the writes: the image push, `Manager.Reset` or `ComputerSystem.Reset`, and the update's Task polled to its end | the rollout's decisions, not BMC data: `rollout_*` metrics (hosts per state, step durations, gates), and in Loki each step with its checks, the Task's messages and a rollback's reason |
+| rollout worker → the state database, and → Loki | a live read of 10-30 GETs per host (systems, managers and their health and identity, `UpdateService`, the firmware inventory, Tasks, Jobs, `ComponentIntegrity`, the reset ActionInfo); then the writes: the image push, `Manager.Reset` or `ComputerSystem.Reset`, and the update's Task polled to its end | the rollout's decisions, not BMC data: the plan, each step with its checks, the Task's messages, a rollback's reason, each gate, the locks |
 | BMC → Vector → Loki (the lab) | nothing read: the BMC posts its `Event` payloads (`MessageId`, `Message`, `Severity`, `EventTimestamp`, `OriginOfCondition`) to the subscription `rollout.py subscribe` made | a line per event, labelled with the BMC and its severity |
 
 The BMCs know nothing of canaries, waves or gates, so the rollout's stream stays even where every BMC pushes; the log
@@ -123,18 +122,31 @@ reads stay too, for what a lost delivery misses. Detail: [BMC events, pushed](#o
 
 ### Pipeline
 
-[pipeline.sh](pipeline.sh) runs **four stages**, for one firmware component per pipeline (the BMC by default):
+A pipeline is one Temporal workflow ([workflow.py](workflow.py)), for one firmware component (the BMC by default).
+`make update` starts it; the site's rollout worker runs it, the only process that reaches the site's BMCs:
 
-1. **plan**: read every BMC live, pre-flight it, place the hosts that pass in waves by the site's policy file `policy.yaml`. 
-`plan.json` records the sha256 of the baseline, catalog and policy, each host's NetBox entry, each BMC's identity (model, service UUID, serial), who planned it (`ROLLOUT_ACTOR`) and the git commit each catalog file was approved in.
-2. **canary**: one host per hardware model, hosts tagged `canary`.
-3. **waves**: growing waves, a gate after each, a soak ( wait time ) between them. The stage refuses to start until the canary's record shows its gate passed, run by `pipeline.sh` or by hand.
-4. **report**: terminal, HTML and `report.json`, from the plan and the run records.
+1. **plan**: read every BMC live, pre-flight it, place the hosts that pass in waves by the site's policy file
+   `policy.yaml`. The plan, saved in the state database, records the sha256 of the baseline, catalog and policy, each
+   host's NetBox entry, each BMC's identity (model, service UUID, serial), who planned it (`ROLLOUT_ACTOR`) and the
+   git commit each catalog file was approved in.
+2. **approval**: the pipeline waits for a person: `make approve`, a Temporal Update. An approval with nothing
+   waiting is refused.
+3. **canary**: one host per hardware model, hosts tagged `canary`.
+4. **approval**, once the canary's gate passed, and its soak.
+5. **waves**: growing waves, a gate after each, a soak (a durable timer) between them.
+6. **report**: the workflow's result; `make report` draws it from the plan and the events at any time.
+
+`make update` and `make approve` follow the pipeline until it waits for a person or ends, then print its report.
+Temporal keeps where each pipeline is, so a restart of the worker or of Temporal doesn't stop it: the workflow goes on
+from its last step and a soak's timer keeps its length. Its UI shows every pipeline step by step, with its write
+actions hidden: approving and cancelling go through `make`, so no one terminates a workflow there by a click and
+leaves its locks held. That's no security boundary: Temporal has no authorizer here, so any client on 127.0.0.1 may
+approve, cancel or terminate, and who approved is a claim (Target architecture).
 
 ### Per-host steps
 
-The hosts of a wave run in parallel (`max_parallel`). Each step is written to `<site>/runs/<pipeline>-<stage>.jsonl`
-before and after it runs, so a run stopped halfway shows where each host was.
+The hosts of a wave run in parallel (`max_parallel`), an activity each. Each step is written to the state database's
+events before and after it runs, so a pipeline stopped halfway shows where each host was.
 
 | # | Step | What it does |
 |----|----|----|
@@ -188,40 +200,36 @@ report's `left_out` lists the rest.
 
 ### Locks, cancel, audit
 
-- A stage takes the lock of every host it will touch in one transaction, or none: a host another pipeline holds stops
-  the stage. Without the state database, `run --yes` doesn't start.
-- At the stage's end the locks go back, except a `needs_attention` host's. A crash or Ctrl-C keeps all of them: a host
-  may be mid-flash. Locks never expire; `make state` shows them, `make unlock HOST=...` releases one.
-- A run that died (kill -9, a lost login, its admin host down) is told from one still going by its connection, named
-  `rollout <pipeline>`: the `dead_runs` view lists a run holding locks with no end recorded and no connection left.
-  `make state` and the pipeline dashboard's Locks panel show it, and its report says INCOMPLETE, its hosts in action
-  needed, not running. The server's TCP keepalives notice a vanished admin host in about 90 s.
-- `make cancel` stops cleanly: the wave running finishes, no wave starts after it, the locks go back, and the report says CANCELLED and who asked.
-- Every event goes into `events` too. The rollout's account may insert rows, never change or delete one. While the
-  database is down the events wait, and 30 s later they go in, in order, on a new connection: a restart doesn't end
-  the history, or the stage's release of its locks.
-- Nothing resumes a stopped run: it is planned again, and pre-flight skips the hosts already on the target.
-
-Two pipelines after one host, on the lab: B, started 3 s after A with the same plan, reached its canary while A held
-the lock. B took no lock and wrote no event.
-
-```
-━━━ stage canary · 15:01:34 UTC ━━━
-locked: 127.1.0.1 by pipeline-20261014T150128Z. One pipeline at a time touches a host: wait for it to end, or make unlock HOST=... once a person checked the host
-━━━ stage canary: FAILED, exit 1 after 2s ━━━
-```
+- A stage takes the lock of every host it will touch in one transaction, or none: a host another pipeline holds, a
+  changed input file or inventory entry, or a host not tagged `writable` refuses the stage before any lock. The
+  report says REFUSED and why, and no host is touched.
+- At the stage's end the locks go back, except a `needs_attention` host's. Locks never expire; `make state` shows
+  them, `make unlock HOST=...` releases one.
+- A host's activity is never retried: a push or a reset isn't re-sent blindly. A worker lost mid-update (killed, its
+  machine down) stops its heartbeat; a minute later, once a worker runs again, the workflow records the host
+  `needs_attention`, keeps its lock and halts the gate. On the lab, the worker killed 20 s into bmc1's push and
+  started 87 s later: within a second bmc1 was `needs_attention`, the canary halted, its lock kept, and the BMC still
+  ran its old build with no task. `docker stop` on the worker lets the hosts under way finish first, for up to an hour.
+- `make cancel` stops cleanly: a signal to the workflow; the wave running finishes, a soak under way ends without its
+  check, no wave starts after it, the locks go back, and the report says CANCELLED and who asked.
+- Every event goes into `events`: the record. The rollout's account may insert rows, never change or delete one.
+  While the database is down a host's events wait, and 30 s later they go in, in order, on a new connection; a host
+  doesn't end until its events are in. The workflow's own events (approvals, gates, a cancel) are retried by
+  Temporal until the database takes them.
+- A pipeline that halted is planned again: pre-flight skips the hosts already on the target.
 
 ### Reports
 
-One report per pipeline that changed something or stopped, in two forms drawn from the same data:
+One report per pipeline, drawn from its plan and events in the state database, in two forms:
 
-- **`report.json`** (schema `rollout-report/1`), for services: `result` (`passed`, `halted`, `cancelled`, `blocked`,
-  `incomplete`, `nothing to do`), where it stopped and why, who planned, approved and ran it, the fleet's versions
-  before and after, `action_needed`, and per host its state, versions, identity and steps with their evidence: every
-  pre-flight check, the update's method, URI, image sha256 and Task with every `MessageId`, the reset, the post-check,
-  the rollback. UTC ISO 8601 times, fixed state words.
-- In the terminal and as `report.html`: the verdict first, then what needs an operator, the versions, and
-  every host by wave with its gate. `make report HOST=127.1.0.3` shows the host selected.
+- **JSON** (`make report ARGS="--save report.json"`, schema `rollout-report/2`), for services: `result` (`passed`,
+  `halted`, `refused`, `cancelled`, `running`, `awaiting approval`, `blocked`, `incomplete`, `nothing to do`), where
+  it stopped and why, who planned it, approved each stage and started it, the fleet's versions before and after,
+  `action_needed`, and per host its state, versions, identity and steps with their evidence: every pre-flight check,
+  the update's method, URI, image sha256 and Task with every `MessageId`, the reset, the post-check, the rollback.
+  UTC ISO 8601 times, fixed state words. `incomplete`: Temporal no longer runs the workflow, yet a stage never ended.
+- In the terminal and as HTML (`ARGS="--html report.html"`): the verdict first, then what needs an operator, the
+  versions, and every host by wave with its gate. `make report HOST=127.1.0.3` shows the host selected.
 
 An update of all ten lab BMCs: the canary, then waves of 3 and 6, every gate passed.
 
@@ -230,7 +238,8 @@ An update of all ten lab BMCs: the canary, then waves of 3 and 6, every gate pas
 ## Failure modes tested on the lab
 
 `make fault SCENARIO=<name>` runs the real pipeline with a fault injected where a real one would show
-([lab/scenario.sh](lab/scenario.sh)); the script checks how each host ended. The single-fault scenarios hit every host,
+([lab/scenario.sh](lab/scenario.sh)); the script approves each stage as a person would, then checks how each host
+ended. The single-fault scenarios hit every host,
 so the canary fails and the waves never run:
 
 | Scenario | The bad update | What the rollout does | Canary ends |
@@ -241,6 +250,7 @@ so the canary fails and the waves never run:
 | `bad-checksum` | the file doesn't match the catalog's sha256 | pre-flight blocks every host; the plan fails | `blocked` |
 | `no-return` | the BMC isn't back within the reset timeout | the rollback's reset times out too: nothing verified, locked for a person | `needs_attention` |
 | `hybrid` | canary fine; in wave 1, one good host, one `unhealthy`, one `rejected` | wave 1 is strict: halt; wave 2 never starts | `updated` |
+| `success` | none: a good update to the build the lab doesn't run, the control | every gate passes, each stage approved | `updated`, every host |
 
 A canary can't catch a fault that hits only some hosts; the gate after each wave stops it spreading. After `hybrid`
 the fleet is on two builds, and the report says which host runs which.
@@ -256,7 +266,6 @@ the fleet is on two builds, and the report says which host runs which.
 ![The report of rejected](docs/runs/rejected.svg)
 ![The report of bad-checksum](docs/runs/bad-checksum.svg)
 ![The report of no-return](docs/runs/no-return.svg)
-![The terminal of make update](docs/runs/update-live.svg)
 
 </details>
 
@@ -264,9 +273,9 @@ the fleet is on two builds, and the report says which host runs which.
 
 | Layer | Command | What it proves |
 |---|---|---|
-| Unit | `make test`: 40 tests, about a second, no BMC | the decisions that stop a bad image, on a real lab BMC's Redfish data ([testdata](tests/testdata/openbmc-gb200.json)) with one fact changed per case. `make update` runs it first |
+| Unit | `make test`: 42 tests, about 4 s, no BMC | the decisions that stop a bad image, on a real lab BMC's Redfish data ([testdata](tests/testdata/openbmc-gb200.json)) with one fact changed per case; the workflow in Temporal's time-skipping test server (downloaded once), its activities replaced. `make update` runs it first |
 | Catalog sync | `make catalog-test`: NetBox itself, needs `make control-up` | the [catalog's sync](#the-firmware-catalog-in-netbox) from a throwaway git repository through a real data source sync; each field against git, the mapping, a moved approval, a removed image, a bad commit. Rolled back, so NetBox keeps nothing |
-| Mutation | `make mutations`: 65 cases | each safety rule broken the way a careless edit would; the test that guards it must fail. 65 of 65 do |
+| Mutation | `make mutations`: 74 cases | each safety rule broken the way a careless edit would; the test that guards it must fail. 74 of 74 do |
 | Fault injection | `make fault SCENARIO=…` | the real pipeline on the lab's BMCs, past the network boundary the unit tests stop at |
 
 | What [tests/test_rollout.py](tests/test_rollout.py) covers | Cases |
@@ -274,17 +283,19 @@ the fleet is on two builds, and the report says which host runs which.
 | Pre-flight | go, skip and block as listed above, each on its own |
 | Post-check | target running; health no worse; a manager gone fails; a new failed task fails; `Completed` with the old firmware fails |
 | One host | failure before the reset: nothing to roll back; after it: the version before is reinstalled, not the target; failed or impossible rollback, failed drain or undrain: `needs_attention`; a different BMC than planned is blocked |
-| Gates | strict waves halt on any failure; a later wave over `failure_rate` of its own hosts, exactly the limit passes; a soak failure halts; a wave that can't pass starts no more hosts; no waves before a passed canary |
-| Change control | a changed or missing input file stops the run; `run --yes` refuses a host not tagged `writable` before any lock |
-| Locks, events | all or none; a `needs_attention` host keeps its lock; the rollout's account can't change or delete an event; events wait for a database that dropped the connection; a dead run is listed and reported incomplete; each pipeline's result for the dashboard, a blocked plan halted |
-| Inventory | NetBox paging; `writable` only from a tag; a device without an HTTPS address or a properly named account is skipped |
+| Gates | strict waves halt on any failure; a later wave over `failure_rate` of its own hosts, exactly the limit passes; a soak failure halts; a wave that can't pass starts no more hosts |
+| The workflow | no stage before its approval, an approval with nothing waiting refused; a host whose worker was lost isn't run again and ends `needs_attention`, halting the gate; a cancel ends a soak unchecked and starts no wave; a refused stage touches no host |
+| Change control | a changed or missing input file stops the stage; a stage refuses a host not tagged `writable` before any lock |
+| Locks, events | all or none; a `needs_attention` host keeps its lock; the rollout's account can't change or delete an event; events wait for a database that dropped the connection, and a host's end waits for them; each pipeline's result and hosts for the dashboard, a blocked plan halted; a workflow Temporal no longer runs reported incomplete |
+| Inventory | NetBox paging; `writable` only from a tag; a device without an HTTPS address or a properly named account is skipped; the exporter's hosts follow NetBox's re-read: added ones read, removed ones no longer served, a changed one read again, never twice at once |
 | Ingest | packages unsigned, re-signed, tampered with, for another machine or holding a link are refused, and with them the batch |
 | BMC events | a writable host subscribed once, to `/events/<host>` with the receiver's credentials; kept on the next run, deleted with `--remove`; an untagged host never touched |
 | Image cache, attestation, logs | a bad cached copy is deleted; SPDM only when it covers the part; log reads survive Loki down, clock skew, a cleared log, a restart |
 
-The mutations are 65 careless edits: a downgrade let through, versions compared as text, a sha256 mismatch ignored,
-the rollback installing the target, the gate halting at exactly `failure_rate`, a held lock let through, `writable`
-taken from a config context, a secret sent as a BMC login, a log line lost while Loki is down… The first run found a
+The mutations are 74 careless edits: a downgrade let through, versions compared as text, a sha256 mismatch ignored,
+the rollback installing the target, the gate halting at exactly `failure_rate`, a held lock let through, a stage
+started without its approval, a lost host's update run again, `writable` taken from a config context, a secret sent
+as a BMC login, a log line lost while Loki is down… The first run found a
 real gap: the strict-wave case had enough failures to halt anyway, so it passed with wave 1 not strict. The gate and
 the post-check were written test-first. There are no CI runners: `make update` runs `make test` and stops on a failure.
 
@@ -314,7 +325,8 @@ Checked on real Redfish services with the latest DMTF schemas.
 **The production fleet:**
 
 - One session per BMC, reused while valid: a login per read adds a log entry each time (an iLO logs every login). A
-  401 on a fresh login isn't retried until a restart, as BMCs lock the account after a few failures.
+  401 on a fresh login isn't retried until the host's NetBox entry changes, as BMCs lock the account after a few
+  failures.
 - A reading's unit comes from its `MetricDefinition`, else its resource's DMTF schema (`ReadingCelsius` is `Cel`), else
   `ReadingUnits`, else the Sensor schema's unit for its `ReadingType` (Gigabyte's v1.0 Sensors report none). A
   threshold of 0 means none is set (iLO 4, AMI's lower thresholds).
@@ -465,7 +477,11 @@ so every component of a model maps to the same hosts.
 
 **The exporter**, `poller.py exporter`, one per site (lab every 10 s on `:9101`, prod every 30 s on `:9102`), crawls
 each BMC on its own loop and serves the latest read; a scrape never triggers a crawl. The site's Prometheus agent
-scrapes it and remote-writes to the control plane, so nothing connects into a site.
+scrapes it and remote-writes to the control plane, so nothing connects into a site. It reads NetBox again every 5 min
+(`--inventory-interval`), with its read-only account: a host added is read from then on, one removed is no longer read
+or served and its session is logged out, and one whose entry changed is read again as NetBox has it now, after its old
+read ended, so one BMC is never read twice at once. NetBox down leaves the hosts read so far as they are;
+`redfish_inventory_read_timestamp_seconds` says when it was last read.
 
 | Metric | What |
 |---|---|
@@ -495,9 +511,9 @@ has no log in the standard: tasks are read by pre-flight and the post-check, and
 | A log wrapped or was cleared | writes a Warning `Gap:` line |
 | A log is large (iDRAC Lifecycle: 4190 entries) | reads newest-first logs until a page with nothing new; stops a pass after 120 s |
 
-**Rollout events** are written to the local run record first, then pushed to Loki labelled only `job` and `site`; the
-pipeline, host and step are JSON fields, so the stream count stays flat. Delivery is best effort: after a failed push,
-Loki and the Pushgateway are tried again 30 s later, and the local record stays complete.
+**Rollout events** go to the state database, the record, and to Loki labelled only `job` and `site`; the pipeline,
+host and step are JSON fields, so the stream count stays flat. Loki's delivery is best effort: after a failed push it
+is tried again 30 s later, and the state database keeps every event.
 
 **BMC events, pushed (the lab).** `make subscribe`, which `make lab-up` runs, gives each BMC tagged `writable` one
 `EventService` subscription: its `Destination` the lab site's receiver at `/events/<the BMC>`, the receiver's
@@ -596,12 +612,12 @@ each step the rollout took on it; the BMC's CPU; and the BMC and its Redfish ser
 
 ### Pipeline
 
-One rollout as an operations page: the run, the verdict, the counts, the plan with each host's pre-flight and wave,
+One pipeline as an operations page: the run, the result, the counts, the plan with each host's pre-flight and wave,
 the gate after each wave, every host's numbered steps (1 pre-flight to 6 undrain, then the soak), the decision log,
-timelines, every error, and the host locks from the state database. **Gate markers** at the top draws each gate's
-decision on the timelines. The Result and the list of pipelines come from the state database's `pipeline_results`, not
-the Pushgateway: a run that died leaves its last push there, running, while the database sees its connection gone and
-says INCOMPLETE.
+timelines, every error, and the host locks. **Gate markers** at the top draws each gate's decision on the timelines.
+The result, the counts, the timelines and the step times come from the state database (`pipeline_results`,
+`pipeline_hosts`, `events`), the steps' detail from Loki; a link opens the pipeline's workflow in Temporal's UI.
+The Fleet dashboard tells a BMC resetting for its update from one down by the worker's `rollout_host_updating`.
 
 **Every gate passed**: the canary, then waves of 3 and 6
 
@@ -718,9 +734,9 @@ account's env vars, which `prod/.env` (git-ignored) sets:
 - **Scheduler**: write and test `drain` and `undrain` (`{node}`); the drain returns once the node is empty.
 - **Images**: the vendor packages in `control/catalog/prod/images.yaml` with their sha256, and the packages of the
   versions running now, so every host has a way back; served from the site's HTTPS cache (`IMAGE_CACHE`).
-- **Run** from an admin host, never the Makefile: `SITE=prod YES=1 ./pipeline.sh "Manager (BMC)"` with `prod/.env`
-  exported, `NETBOX_TOKEN` the rollout's token, one `STATE_DB` for every admin host, and `ROLLOUT_ACTOR` naming who
-  authorized it.
+- **Run**: start prod's rollout worker for the window only, `make site-up SITE=prod COMPOSE_PROFILES=rollout` (it
+  takes the BMC accounts from `prod/.env`), then `SITE=prod venv/bin/python pipeline.py start "Manager (BMC)"` and
+  `approve`, never the Makefile's `update`, with `ROLLOUT_ACTOR` naming who authorized it. Stop the worker after.
 
 The rollout order: rings (the lab, then internal and spare nodes, then production region by region), one component
 per pipeline (the BMC first, as it carries the other updates, then BIOS, then the rest), and production's policy:
@@ -741,10 +757,10 @@ The BMC stays the only truth about what runs: a host is read again over Redfish 
 | Site cache | nginx over HTTPS per site | the same, in the lab site |
 | Catalog, baseline | YAML in its own git repository, every change checked in CI; NetBox pulls it to show it | YAML in this repository; NetBox pulls it to show it; the plan freezes what it used |
 | Inventory | NetBox or Nautobot, SSO, backed up | NetBox, a read-only account per service |
-| API, approval | a service, with an approval between the canary and wave 1 | the CLI: `make`, `YES=1` |
-| Workflow engine | Temporal or Argo Workflows: resumes after a crash | `pipeline.sh` and `rollout.py run`; no resume |
-| Rollout state | PostgreSQL for every site, the gate as a query, partitioned retention | PostgreSQL: locks, append-only events, no retention |
-| Site agent | long-lived, one per site, its own `/metrics` | `rollout.py run` on an admin host, pushing to a Pushgateway |
+| API, approval | an approval before each stage, by an authenticated person | Temporal Updates through `make approve`; who approved is a claim: no authorizer, any client on 127.0.0.1 |
+| Workflow engine | Temporal: resumes after a crash, an authorizer (mTLS or JWT), a namespace per environment | Temporal 1.32 in the control plane, one workflow per pipeline; no authorizer; its UI without write actions |
+| Rollout state | PostgreSQL for every site, the gate as a query, partitioned retention | PostgreSQL: plans, locks, append-only events, no retention; Temporal: each workflow, 30 days after it closes |
+| Site agent | long-lived, one per site, its own `/metrics` | the rollout worker, long-lived, its `/metrics` through the site's agent; the lab only |
 | Scheduler | Slurm or Kubernetes, through a validated integration | hooks, none configured |
 | Provisioning | Ironic or Metal3 owns each host's power, boot and reinstall. The rollout either takes the host from it (Ironic maintenance mode, Metal3's detached annotation) before taking its lock and gives it back after, or hands it the update (`HostFirmwareComponents`, an Ironic service step). Never two actors on one BMC: a power sync during the update's reset, or a reinstall mid-flash | none: the rollout is the only actor on a BMC |
 | In-band updates | an in-band runner per site, its own task queue: `ansible-runner` (or Salt) on one host, SSH, the vendor's tool | none: Redfish only |
@@ -752,26 +768,26 @@ The BMC stays the only truth about what runs: a host is read again over Redfish 
 | Alerts | Alertmanager pages on a halt or `needs_attention` | none |
 | BMC events | `EventService` subscriptions to a receiver per site (Vector), forwarding to Loki | the logs, polled every 5 minutes; the lab's BMCs push theirs to Vector |
 
-### The rollout in a workflow engine
+### The rollout in Temporal
 
-In production a rollout runs as a workflow in a durable engine, Temporal (or Argo Workflows on Kubernetes), not as
-`pipeline.sh` on an admin host. The engine takes the orchestration; the per-host steps and their Redfish code don't
-change, they become the engine's activities, run by each site's agent.
+A pipeline is a workflow in Temporal, a service of the control plane; each site's worker runs it and its activities,
+and connects out to Temporal, so the site still accepts no connection. The per-host steps and their Redfish code are
+`rollout.py`'s, one activity per host.
 
-| Today: `pipeline.sh`, `rollout.py run` | In the engine |
+| Temporal keeps | The state database keeps |
 |---|---|
-| a process per stage; a crash keeps the locks, and a person plans the run again | one workflow per rollout: its history is replayed after a crash, and it goes on from the last step that finished |
-| the soak a `sleep` | a durable timer, which a restart doesn't reset |
-| `YES=1` before the run starts | a signal: a person approves wave 1 after the canary, through the API |
-| each host's steps in a thread on an admin host | activities on the site's task queue, run by that site's agent, the only one that reaches its BMCs; the agent polls the engine, so the site still only connects out |
-| `make cancel` writes a file | a cancellation: the wave under way finishes, no wave starts after it |
-| metrics pushed to a Pushgateway | the agent's and the engine's own `/metrics`, scraped |
+| where each pipeline is: its stage and wave, its soak timer, a pending approval, a cancel | the plan: a plan of about 1,000 hosts already passes the 2 MiB Temporal takes as a workflow's input, so the workflow names its pipeline, and its activities read the plan by that name |
+| each host's activity, its outcome, and whether its worker still heartbeats | every event, the record; the locks, as Temporal has no lock across workflows |
+| who approved each stage, as the workflow's history | what Grafana and `make report` read, for as long as wanted: Temporal deletes a closed workflow's history after 30 days |
 
-What stays: the plan frozen as the workflow's input, pre-flight on a fresh read before each host, the gates, a lock
-per host in the state database, the run record and `report.json`. Why not make `pipeline.sh` resume instead: after a
-crash mid-flash the BMC may or may not have taken the image. The engine knows which steps finished, and the push and
-the reset are never retried blindly: the activity reads the BMC again first (is the target running, is a task still
-open) and acts on what it finds.
+Never retried: a host's update and the plan. Retried until the database answers: the workflow's own events and a
+stage's end. The workflow code runs in Temporal's sandbox, which replays it; `rollout.gate()` is passed through
+unchanged. A change to the workflow's code while a pipeline runs may not replay: restart the worker between pipelines,
+or use Temporal's versioning once pipelines overlap (ponytail: not built). One workflow's history takes about 3.5
+events per host, so a pipeline of more than about 2,900 hosts nears Temporal's 10,240-event warning: Continue-As-New
+per wave above that (not built). Why not a script that resumes: after a crash mid-flash the BMC may or may not have
+taken the image. The workflow knows which steps finished, and a host whose activity was cut is left for a person, read
+again before anything acts on it.
 
 ### Out-of-band and in-band updates, one pipeline
 
@@ -848,8 +864,8 @@ read-only while each one writes to the BMC. They need a lab host of each real mo
   orchestration belongs to [the workflow engine](#the-rollout-in-a-workflow-engine).
 - **Alerts**: Alertmanager paging on a halt, a host left `needs_attention`, a BMC down outside an update, a log about
   to wrap.
-- **A rollout API**, with an approval between the canary and wave 1, which a person, Salt or Ansible can call; the CLI
-  only today.
+- **An authorizer on Temporal** (mTLS or JWT), so an approval's approver is authenticated, not a claim, and the UI's
+  readers are logged in.
 - **Limits beyond racks** (per PDU, fabric pod or spare capacity), and **rings**: rolling out region by region.
 - **Pull integrity**: what a BMC pulls is never seen by the agent, so its sha256 isn't checked against the catalog; it
   needs a digest-addressed, immutable store.
@@ -858,8 +874,9 @@ read-only while each one writes to the BMC. They need a lab host of each real mo
 
 ```
 Makefile        every command: make help
-pipeline.sh     plan → canary → waves → report
-rollout.py      plan, run, report
+workflow.py     the pipeline as a Temporal workflow: plan → approval → canary → approval → waves → report
+pipeline.py     its activities, the site's worker, and the commands: start, approve, cancel
+rollout.py      plan, report, a host's steps
 poller.py       collect, the views (health, firmware, inventory, telemetry, capabilities, diff, oem) and the exporter
 redfish.py      the Redfish connection both tools share: session, token, GET, POST, DELETE
 constants.py    what to crawl, table columns, rollout constants
@@ -867,12 +884,12 @@ helpers.py      shared helpers
 tests/          test_rollout.py (make test), test_firmware_catalog.py (make catalog-test), mutations.py (make mutations),
                 testdata/: a lab BMC's Redfish data
 control/        the control plane: ingest/ (download, sandbox verify, promote, the pinned key), store/, netbox/ (seed.py, firmware_catalog.py),
-                state/schema.sql, observability/ (Prometheus, Loki, Grafana), catalog/<site>/ (baseline, images)
-site/           a site: the exporter's Dockerfile, the Prometheus agent, cache/ (nginx), vector.yaml (the event receiver)
+                state/schema.sql, temporal/ (its dynamic config), observability/ (Prometheus, Loki, Grafana), catalog/<site>/ (baseline, images)
+site/           a site: the Dockerfile of the exporter and the rollout worker, the Prometheus agent, cache/ (nginx), vector.yaml (the event receiver)
 lab/            the lab: the BMCs' Dockerfile and Compose, scenario.sh, policy.yaml, prometheus-agent.yml
 prod/           the real fleet's site: policy.yaml, prometheus-agent.yml; .env stays local
 docs/           diagrams; runs/: reports of real lab runs; grafana/, netbox/: screenshots
 ```
 
-Secrets stay local and git-ignored: `make` generates the control plane's `.netbox.env`, `.tokens.env` and `.state.env`
+Secrets stay local and git-ignored: `make` generates the control plane's `.netbox.env`, `.tokens.env`, `.state.env` and `.temporal.env`
 with random values; you write `.grafana.env` and `prod/.env`.

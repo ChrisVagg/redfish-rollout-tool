@@ -60,10 +60,7 @@ IMAGES = CATALOG / "images.yaml"  # the firmware image files kept per model, com
 # needs into SPOOL, checks its sha256, and pushes it from there. Without one, the files are next to images.yaml
 IMAGE_CACHE = os.environ.get("IMAGE_CACHE")
 SPOOL = SITE / "spool"
-# Lab testing: the bad-update scenario a pipeline runs (lab/scenario.sh sets it), a label on its metrics; none otherwise
-SCENARIO = os.environ.get("SCENARIO") or "none"
 CACHE_CA = SITE / "cache" / "tls.crt"  # the cache's certificate when it is self-signed, as the lab's
-RUNS = SITE / "runs"  # the record of each rollout run: runs/<pipeline>-<stage>.jsonl, one line per event
 ROLLOUT = SITE / "policy.yaml"  # how firmware rolls out on the site: canary, waves, gates
 # The rollout policy when the site has none, each value overridable in <site>/policy.yaml or by an option:
 #   canary_per_model  hosts of each hardware model that go first (hosts tagged canary in NetBox first)
@@ -77,7 +74,9 @@ ROLLOUT_DEFAULTS = {"canary_per_model": 1, "waves": [5, 25, 100], "max_per_rack"
                     "failure_rate": 0.02, "max_parallel": 50, "soak": 1800, "drain": None, "undrain": None}
 SCHEDULER_TIMEOUT = 24 * 3600  # seconds a drain may take to empty a host, or an undrain to finish, before it fails
 TASK_TIMEOUT = 1800  # seconds an update task may run
-RETRY_AFTER = 30  # seconds before Loki, the Pushgateway or the state database is tried again after a failure
+RETRY_AFTER = 30  # seconds before Loki or the state database is tried again after a failure
+REPO = Path(__file__).resolve().parent  # the repository: the worker runs in it, and a plan names its files relative to it
+TEMPORAL = os.environ.get("TEMPORAL", "127.0.0.1:7233")  # the workflow engine's frontend, the control plane's
 SNAPSHOTS = SITE / "snapshots"  # the latest crawl of each host, read by the views
 PREVIOUS = SNAPSHOTS / "previous"  # the crawl before it, for the diff view
 DMTF = "https://redfish.dmtf.org/schemas/v1/"
@@ -148,13 +147,8 @@ ACTION_ROW = ("Host", "Wave", "Result", "Why", "Next")
 WAVE_ROW = ("Wave", "Host", "Result", "Versions", "Took", "Why")
 LEFT_OUT_ROW = ("Host", "Verdict", "Running", "Target", "Why")
 STEP_ROW = ("Step", "Started (UTC)", "Took", "Result", "Detail")
-REPORT_SCHEMA = "rollout-report/1"  # the version of report.json's layout, for the services that read it
+REPORT_SCHEMA = "rollout-report/2"  # the version of the report's JSON layout, for the services that read it
 # What a host that didn't end updated needs next: these make the report's "action needed"
-# Where a host is, as a number for Grafana's timeline (rollout_host_step): the step it is in while it runs, then how it
-# ended. The pipeline dashboard maps each back to its name and colour
-HOST_STEP = {"untouched": 0, "pre-flight": 1, "drain": 2, "update": 3, "reset": 4, "post-check": 5, "rollback": 6,
-             "undrain": 7, "updated": 10, "rolled_back": 11, "failed": 12, "needs_attention": 13, "blocked": 14,
-             "skipped": 15, "incomplete": 16}
 NEXT_STEP = {"failed": "the old firmware still runs: read the task's messages before trying again",
              "rolled_back": "back on the version from before, verified: find out why the new one failed first",
              "needs_attention": "not verified: check the BMC answers and which version it runs, then give it back; "
@@ -168,9 +162,6 @@ RESET_PREFERENCE = {"Manager": ("GracefulRestart", "ForceRestart"),
                     "Chassis": ("PowerCycle", "FullPowerCycle", "ForceRestart")}
 # The end states of a host that count against the rollout: halting looks at them after every wave
 FAILED_STATES = {"failed", "rolled_back", "needs_attention"}
-# Every state a host of a run can be in: the metrics push each one, 0 when no host is in it
-HOST_STATES = ("running", "untouched", "updated", "rolled_back", "failed", "needs_attention", "blocked", "skipped",
-               "incomplete")
 CAPABILITIES_ROW = ("Model", "Hosts", "Sample", "Redfish", "Types", "Services", "Actions", "SimpleUpdate",
                     "Push update", "Telemetry", "Sensors", "Attestation")
 STYLE = {"OK": "green", "Enabled": "green", "Connected": "green", "Warning": "yellow", "Critical": "bold red",
@@ -187,7 +178,7 @@ SUMMARY = ("Host", "Vendor", "Project", "Connection", "Resources", "Errors", "Se
            "Manufacturer", "Model", "Health", "Error")
 # No answer at all, as opposed to an error answer: connection refused or dropped, TLS failure, timeout, retries used up.
 SILENT = (requests.ConnectionError, requests.Timeout, requests.exceptions.RetryError)
-# Faults the lab injects into an update (rollout.py run --fault [HOST=]KIND), each where a real one would show
+# Faults the lab injects into an update (pipeline.py start --fault [HOST=]KIND), each where a real one would show
 FAULTS = {"unhealthy": "the new firmware runs, then the post-check fails, as a health regression would",
           "rejected": "the payload is cut to 8 MiB on its way to the BMC, which refuses it",
           "silent-fail": "the BMC gets the running version's package as the target's: it takes it, the version stays",
