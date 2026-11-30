@@ -3,3 +3,4 @@ PyYAML
 rich
 psycopg[binary]
 temporalio==1.35.0
+prometheus_client

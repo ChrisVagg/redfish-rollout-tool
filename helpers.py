@@ -5,11 +5,15 @@ import json
 import logging
 import re
 import sys
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import urllib3
+import yaml
+from prometheus_client.samples import Sample
 from rich.console import Console, Group
 from rich.table import Column, Table
 from rich.text import Text
@@ -180,11 +184,9 @@ def connection(snap) -> str:
     return "Failed" if "error" in snap["resources"].get(ROOT, {}) else "Connected"
 
 
-# One Prometheus sample in the text format, label values escaped: metric{label="value",...} value
-def sample(metric, value, **labels) -> str:
-    # lambda v: a label value -> escaped for the text format
-    esc = lambda v: str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    return metric + ("{" + ",".join(f'{k}="{esc(v)}"' for k, v in labels.items()) + "}" if labels else "") + f" {value}"
+# One Prometheus sample, its label values as text: prometheus_client writes and escapes the exposition
+def sample(metric, value, **labels) -> Sample:
+    return Sample(metric, {k: str(v) for k, v in labels.items()}, value)
 
 
 # ---- Tables ----
@@ -198,20 +200,33 @@ def style(key, value) -> str:
 
 # A Rich table of rows; without rows it returns the empty rows, so an empty section renders nothing
 def block(title, headers, rows, key=lambda header, row: header, **table) -> Table | list:
-    """Cells are Text, so BMC strings are never markup. Cells are styled by value, and by key(header, row) for
+    """Cells are Text, so BMC strings are never markup; a cell already Text keeps its own styles. Cells are styled by value, and by key(header, row) for
     *Enabled properties; the default key lambda names the cell by its column header. Nothing is cut: a column is at
     least as wide as its name, and a value too long for the terminal folds onto the next line instead of ending
     in '…'."""
-    t = Table(*(Column(h, overflow="fold", min_width=len(h)) for h in headers),
+    t = Table(*(Column(h, overflow="fold", min_width=len(h.split("\n")[0])) for h in headers),
               **{"title": title, "title_justify": "left", "title_style": "bold", "expand": True, **table})
     for row in rows:
-        t.add_row(*(Text(c, style=style(key(h, row), c)) for h, c in zip(headers, row)))
+        t.add_row(*(c if isinstance(c, Text) else Text(c, style=style(key(h, row), c))
+                    for h, c in zip(headers, row)))
     return rows and t
 
 
 # How often each value occurs, most common first: "12 OK · 1 Warning"
 def tally(values) -> str:
     return " · ".join(f"{n} {v}" for v, n in Counter(values).most_common())
+
+
+# ---- The firmware catalog, YAML in git ----
+
+# baseline.yaml, {model: {component: approved version}}, or images.yaml, {model: {component: {version: {"file",
+# "sha256"}}}}, every value as text (2.20 stays 2.20); {} without the file. A component is a row name or SoftwareId:<id>;
+# an image's file is a path relative to images.yaml for a multipart push, or a URL a BMC pulls with SimpleUpdate
+def load_catalog(path) -> dict:
+    try:
+        return yaml.load(Path(path).read_text(), Loader=yaml.BaseLoader) or {}
+    except FileNotFoundError:
+        return {}
 
 
 # ---- Snapshots: collect writes one per host; the views read them ----
@@ -288,9 +303,9 @@ def output_options() -> argparse.ArgumentParser:
     return output
 
 
-# Print what a command returns, then write the files asked for with --json, --html and --svg
-def show(renderables, args) -> None:
-    console = Console(record=True)
+# Print what a command returns, then write the files asked for with --json, --html and --svg; console: where it prints
+def show(renderables, args, console=None) -> None:
+    console = console or Console(record=True)
     for r in renderables:  # one print each: printed together, consecutive Texts would join on one line
         console.print(r)
     if args.json:
@@ -299,3 +314,11 @@ def show(renderables, args) -> None:
         console.save_html(args.html, clear=False)
     if args.svg:
         console.save_svg(args.svg, title=" ".join(Path(a).name for a in sys.argv[:2]))
+
+
+# Logs in UTC, like the events and the reports, without urllib3's noise
+def setup_logging() -> None:
+    logging.Formatter.converter = time.gmtime
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s UTC %(levelname)s %(message)s")
+    logging.getLogger("urllib3").setLevel(logging.ERROR)
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)

@@ -2894,6 +2894,562 @@
     "h": 6
    },
    "transparent": true
+  },
+  {
+   "type": "row",
+   "title": "The engine: Temporal and the site's worker, for every pipeline of the site",
+   "id": 31,
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "x": 0,
+    "y": 123,
+    "w": 24,
+    "h": 1
+   }
+  },
+  {
+   "id": 32,
+   "type": "stat",
+   "title": "Worker connected",
+   "description": "Whether the site's rollout worker polls its task queue now. NONE: no pipeline of the site moves, and make update or make approve says no worker answers: make site-up starts it (prod: only in a change window)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 0,
+    "y": 124,
+    "w": 6,
+    "h": 4
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "sum(temporal_num_pollers{job=\"rollout-worker\",site=\"$site\",task_queue=\"site-$site\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "-",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "#a4adbc"
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "NONE",
+         "color": "#bb626d",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "range",
+       "options": {
+        "from": 1,
+        "to": 1000000000.0,
+        "result": {
+         "text": "yes",
+         "color": "#00c9a7",
+         "index": 1
+        }
+       }
+      }
+     ],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#a4adbc",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "wideLayout": true,
+    "showPercentChange": false
+   }
+  },
+  {
+   "id": 33,
+   "type": "stat",
+   "title": "Hosts updating now",
+   "description": "Hosts whose update steps (update_host) run now, every pipeline of the site together",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 6,
+    "y": 124,
+    "w": 6,
+    "h": 4
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "sum(rollout_host_updating{site=\"$site\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "-",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "#3ee6c4"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#3ee6c4",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "wideLayout": true,
+    "showPercentChange": false
+   }
+  },
+  {
+   "id": 34,
+   "type": "stat",
+   "title": "Worker slots in use",
+   "description": "Activities the worker runs now, of its 100 (ACTIVITIES, worker.py). Near 100: a new host waits for a slot, Waiting for the worker below rises",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 12,
+    "y": 124,
+    "w": 6,
+    "h": 4
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "sum(temporal_worker_task_slots_used{job=\"rollout-worker\",site=\"$site\",worker_type=\"ActivityWorker\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "-",
+     "color": {
+      "mode": "thresholds",
+      "fixedColor": "#a4adbc"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#a4adbc",
+        "value": null
+       },
+       {
+        "color": "#d6a45a",
+        "value": 80
+       },
+       {
+        "color": "#bb626d",
+        "value": 100
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "wideLayout": true,
+    "showPercentChange": false
+   }
+  },
+  {
+   "id": 35,
+   "type": "stat",
+   "title": "History events per pipeline, p99",
+   "description": "About how many history events the site's pipelines reached in the time range, from Temporal's buckets: about 3.5 per host. Temporal warns from 10,240 and stops a workflow at 51,200, near 14,500 hosts; plan a pipeline of more than about 2,900 hosts in parts",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 18,
+    "y": 124,
+    "w": 6,
+    "h": 4
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "histogram_quantile(0.99, sum by (le) (increase(history_count_bucket{job=\"temporal\",namespace=\"rollout\"}[$__range])))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "-",
+     "color": {
+      "mode": "thresholds",
+      "fixedColor": "#a4adbc"
+     },
+     "unit": "none",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#00c9a7",
+        "value": null
+       },
+       {
+        "color": "#d6a45a",
+        "value": 10240
+       },
+       {
+        "color": "#bb626d",
+        "value": 51200
+       }
+      ]
+     },
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "wideLayout": true,
+    "showPercentChange": false
+   }
+  },
+  {
+   "id": 36,
+   "type": "timeseries",
+   "title": "Failures in the engine",
+   "description": "None, when all is well. Activity failed: a step raised, e.g. a stage refused (begin_stage) or the plan (plan_stage). Workflow task failed: the workflow's code can't go on, e.g. workflows.py changed under a running pipeline and no longer replays: it waits until the code is back. Worker lost: a host's activity stopped heartbeating, the host ends needs_attention",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 0,
+    "y": 128,
+    "w": 12,
+    "h": 8
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "sum by (activity_type) (increase(temporal_activity_execution_failed{job=\"rollout-worker\",site=\"$site\"}[$__rate_interval])) > 0",
+     "legendFormat": "activity failed · {{activity_type}}",
+     "instant": false,
+     "range": true
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "B",
+     "expr": "sum by (failure_reason) (increase(temporal_workflow_task_execution_failed{job=\"rollout-worker\",site=\"$site\"}[$__rate_interval])) > 0",
+     "legendFormat": "workflow task failed · {{failure_reason}}",
+     "instant": false,
+     "range": true
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "C",
+     "expr": "sum(increase(heartbeat_timeout{job=\"temporal\",namespace=\"rollout\"}[$__rate_interval])) > 0",
+     "legendFormat": "worker lost mid-activity (heartbeat timeout)",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "none",
+     "custom": {
+      "drawStyle": "bars",
+      "fillOpacity": 60,
+      "lineWidth": 1,
+      "spanNulls": false,
+      "showPoints": "never"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi"
+    }
+   }
+  },
+  {
+   "id": 37,
+   "type": "timeseries",
+   "title": "Waiting for the worker, p95",
+   "description": "From scheduled until the worker picked it up. Milliseconds normally; seconds or more: the worker is full (slots in use) or was down, and the pipeline waited for it",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 12,
+    "y": 128,
+    "w": 12,
+    "h": 8
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "histogram_quantile(0.95, sum by (le) (rate(temporal_activity_schedule_to_start_latency_bucket{job=\"rollout-worker\",site=\"$site\"}[$__rate_interval])))",
+     "legendFormat": "an activity: a host's steps, a record",
+     "instant": false,
+     "range": true
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "B",
+     "expr": "histogram_quantile(0.95, sum by (le) (rate(temporal_workflow_task_schedule_to_start_latency_bucket{job=\"rollout-worker\",site=\"$site\"}[$__rate_interval])))",
+     "legendFormat": "a workflow task: the pipeline's next decision",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "none",
+     "unit": "ms",
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "spanNulls": false,
+      "showPoints": "never"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi"
+    }
+   }
+  },
+  {
+   "id": 38,
+   "type": "table",
+   "title": "Activities in the time range: runs and how long they took",
+   "description": "The activities of the site's pipelines that ended in the time range: update_host is one host's steps (pre-flight to undrain or rollback), soak_check a wave's soak check, plan_stage the plan. A host still updating shows once it ended. From the worker's histograms, so p50 and p95 are bucket estimates",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "transparent": true,
+   "gridPos": {
+    "x": 0,
+    "y": 136,
+    "w": 24,
+    "h": 7
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "A",
+     "expr": "round(sum by (activity_type) (increase(temporal_activity_execution_latency_count{job=\"rollout-worker\",site=\"$site\"}[$__range]))) > 0",
+     "legendFormat": "",
+     "instant": true,
+     "range": false,
+     "format": "table"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "B",
+     "expr": "histogram_quantile(0.5, sum by (le, activity_type) (increase(temporal_activity_execution_latency_bucket{job=\"rollout-worker\",site=\"$site\"}[$__range]))) > 0",
+     "legendFormat": "",
+     "instant": true,
+     "range": false,
+     "format": "table"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "refId": "C",
+     "expr": "histogram_quantile(0.95, sum by (le, activity_type) (increase(temporal_activity_execution_latency_bucket{job=\"rollout-worker\",site=\"$site\"}[$__range]))) > 0",
+     "legendFormat": "",
+     "instant": true,
+     "range": false,
+     "format": "table"
+    }
+   ],
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {
+       "Time": true
+      },
+      "renameByName": {
+       "activity_type": "activity",
+       "Value #A": "runs",
+       "Value #B": "p50",
+       "Value #C": "p95"
+      }
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "p95",
+        "desc": true
+       }
+      ]
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "-"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "p50|p95"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "ms"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   }
   }
  ],
  "templating": {

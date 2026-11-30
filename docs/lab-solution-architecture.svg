@@ -1,4 +1,4 @@
-<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The lab today, drawn on the production firmware-update system's layout: only what the lab implements is drawn, each part where the production system has it. Supply chain: control/ingest/download-fw-package.sh downloads the two newest GB200 NVL builds over HTTPS from OpenBMC's Jenkins, the lab's vendor channel; control/ingest/verify-fw-package.sh checks each package in the sandbox, a container with no network, a read-only root and no privileges: only an OpenBMC package's regular files, its signatures against OpenBMC's development key pinned in the repository, and its MANIFEST's machine; control/ingest/promote-store-fw-package.sh checks each listed package's sha256 again, uploads both into the approved store, a SeaweedFS bucket that serves as the source for cached copies and allows anonymous S3 reads only, records their sha256, approves the newer as is, and deletes the downloads. The ingest's scripts enforce the checks, not the store; there is no quarantine host and no lab test. Control plane: the make targets are the CLI, make approve the approval before each stage; no API yet; Temporal is the pipeline controller, a workflow per pipeline with its UI on port 8233, its worker at the site reading the firmware catalog, baseline.yaml and images.yaml, and the inventory from NetBox, read by each service with its own read-only account; the rollout state is PostgreSQL, each pipeline's plan, a lock per host and every event, and Grafana reads it over SQL with an account that may only read; a pipeline resumes after a restart of its worker or of Temporal; the BMC logins are static, OpenBMC's public default set in the Makefile; no Vault. Each site: the rollout worker, pipeline.py worker, is the site agent; it fetches each image from the image cache, nginx over HTTPS on port 8443, which fetches it from the store on cache misses, and pushes it to the BMCs, ten emulated in QEMU, with update, tasks and reset over Redfish. Observability, metrics and events: the rollout worker sends every event of its pipelines to Loki on port 3100, POST /loki/api/v1/push; exporter-lab, poller.py exporter on port 9101 beside the BMCs, reads every BMC over Redfish every 10 seconds, and the site's Prometheus agent scrapes it every 10 seconds and pushes the samples to Prometheus on port 9090 (remote write), so the control plane never connects into the site; Prometheus scrapes GET /metrics from Temporal every 10 seconds; Grafana on port 3000 has Prometheus, Loki and the state database as its data sources. BMC events: make subscribe gives each lab BMC one EventService subscription, and the BMC posts each event to the site's event receiver, Vector on port 8088, behind the credentials the subscription carries; Vector writes one Loki line per event, job bmc-event. The exporter also sends each BMC's new log entries to Loki every 5 minutes. The dashed outlines' colours show where each section runs: blue for the control plane, with its supply chain and observability; amber for each site's management network.">
+<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The lab today, drawn on the production firmware-update system's layout: only what the lab implements is drawn, each part where the production system has it. Supply chain: control/ingest/download-fw-package.sh downloads the two newest GB200 NVL builds over HTTPS from OpenBMC's Jenkins, the lab's vendor channel; control/ingest/verify-fw-package.sh checks each package in the sandbox, a container with no network, a read-only root and no privileges: only an OpenBMC package's regular files, its signatures against OpenBMC's development key pinned in the repository, and its MANIFEST's machine; control/ingest/promote-store-fw-package.sh checks each listed package's sha256 again, uploads both into the approved store, a SeaweedFS bucket that serves as the source for cached copies and allows anonymous S3 reads only, records their sha256, approves the newer as is, and deletes the downloads. The ingest's scripts enforce the checks, not the store; there is no quarantine host and no lab test. Control plane: the make targets are the CLI, make approve the approval before each stage; no API yet; the workflow engine is Temporal, one workflow per pipeline, its UI on port 8233, its frontend on port 7233, with its own PostgreSQL as the engine store, where each workflow's history, timers and approvals are kept, so a pipeline resumes after a restart of its worker or of Temporal; the firmware catalog, baseline.yaml and images.yaml, and the inventory, NetBox, read by each service with its own read-only account, go to the rollout worker, which plans; the rollout state is PostgreSQL, each pipeline's plan, a lock per host and every event, which the rollout worker writes and Grafana reads over SQL with an account that may only read; the BMC logins are static, OpenBMC's public default set in the Makefile; no Vault. Each site: the rollout worker, Temporal's worker of the site (worker.py rollout, metrics on port 9301), is the site agent: it polls Temporal on port 7233 for its site's tasks, the plan and one activity per host, so the site only connects out; it fetches each image from the image cache, nginx over HTTPS on port 8443, which fetches it from the store on cache misses, and pushes it to the BMCs, ten emulated in QEMU, with update, tasks and reset over Redfish. Observability, metrics and events: the rollout worker sends every event of its pipelines to Loki on port 3100, POST /loki/api/v1/push; the collect worker, the only reader of the BMCs, runs the site's collect, a Temporal workflow every 5 minutes that reads every BMC's whole Redfish tree over one kept session, and serves its metrics on port 9101; the site's Prometheus agent scrapes it and the rollout worker every 10 seconds and pushes the samples to Prometheus on port 9090 (remote write), so the control plane never connects into the site; Prometheus scrapes GET /metrics from Temporal every 10 seconds; Grafana on port 3000 has Prometheus, Loki and the state database as its data sources. BMC events: make subscribe gives each lab BMC one EventService subscription, and the BMC posts each event to the site's event receiver, Vector on port 8088, behind the credentials the subscription carries; Vector writes one Loki line per event, job bmc-event. The collect also sends each BMC's new log entries to Loki, every 5 minutes. The dashed outlines' colours show where each section runs: blue for the control plane, with its supply chain and observability; amber for each site's management network.">
   <style>
     .pl text { font-family: var(--mono, monospace); }
     .pl .bg { fill: var(--bg-deep, #050708); }
@@ -38,7 +38,7 @@
     <rect class="bg" x="0" y="0" width="900" height="600" rx="12"/>
     <!-- every box sits where prod-solution-architecture.svg has it; a part the lab doesn't have leaves its place empty -->
     <text class="band hi" x="880" y="24" text-anchor="end">THE LAB TODAY</text>
-    <text class="band hi" x="20" y="24">SUPPLY CHAIN · FW IMAGE LIFECYCLE</text>
+    <text class="band hi" x="20" y="24">SUPPLY CHAIN · FW IMAGE LIFECYCLE · THE INGEST WORKFLOW, APPROVED BEFORE THE PROMOTION</text>
     <rect class="cut ctl" x="20" y="30" width="860" height="74" rx="10"/>
     <!-- no quarantine host: the download runs on the control host; the lab test's place stays empty -->
     <rect class="box" x="40" y="44" width="150" height="46" rx="8"/><rect class="bar g-img" x="40" y="52" width="3" height="30" rx="1.5"/>
@@ -63,31 +63,38 @@
     <rect class="box" x="40" y="266" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="274" width="3" height="30" rx="1.5"/>
     <text class="name" x="125" y="286" text-anchor="middle">Inventory / CMDB</text><text class="sub" x="125" y="302" text-anchor="middle">NetBox · 127.0.0.1:8000</text>
     <rect class="box" x="260" y="206" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="226" text-anchor="middle">Pipeline controller</text><text class="sub" x="345" y="242" text-anchor="middle">Temporal · UI :8233</text>
+    <text class="name" x="345" y="226" text-anchor="middle">Workflow engine</text><text class="sub" x="345" y="242" text-anchor="middle">Temporal · UI :8233</text>
+    <!-- Temporal's own PostgreSQL: where each pipeline's workflow is, its history, timers and approvals -->
+    <rect class="box" x="260" y="140" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="345" y="160" text-anchor="middle">Engine store</text><text class="sub" x="345" y="176" text-anchor="middle">Temporal's PostgreSQL</text>
+    <path class="edge g-wf" d="M345 190V202" marker-end="url(#pl-wf)" marker-start="url(#pl-wf)"/>
     <rect class="box" x="450" y="206" width="170" height="46" rx="8"/><rect class="bar g-wf" x="450" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="535" y="226" text-anchor="middle">Rollout state</text><text class="sub" x="535" y="242" text-anchor="middle">PostgreSQL: locks, events</text>
+    <text class="name" x="535" y="226" text-anchor="middle">Rollout state</text><text class="sub" x="535" y="242" text-anchor="middle">plans · locks · events</text>
     <rect class="box" x="450" y="266" width="170" height="46" rx="8"/><rect class="bar g-sec" x="450" y="274" width="3" height="30" rx="1.5"/>
     <text class="name" x="535" y="286" text-anchor="middle">Secrets</text><text class="sub" x="535" y="302" text-anchor="middle">static logins · no Vault</text>
     <path class="edge g-wf" d="M210 163H235V218H256" marker-end="url(#pl-wf)"/>
-    <path class="edge g-inv" d="M210 229H256" marker-end="url(#pl-inv)"/>
-    <path class="edge g-inv" d="M210 289H235V240H256" marker-end="url(#pl-inv)"/>
-    <path class="edge g-wf" d="M434 229H446" marker-end="url(#pl-wf)" marker-start="url(#pl-wf)"/>
+    <!-- the plan, in the worker: the catalog's files and NetBox's devices, with the worker's read-only account -->
+    <path class="edge g-inv" d="M210 229H222V376H296V386" marker-end="url(#pl-inv)"/>
+    <path class="edge g-inv" d="M210 289H222"/>
+    <text class="elabel" x="216" y="372" text-anchor="end">the plan: catalog · NetBox</text>
+    <!-- the worker keeps each pipeline's plan, its events and its hosts' locks in the state database -->
+    <path class="edge g-wf" d="M430 400H440V240H446" marker-end="url(#pl-wf)"/>
+    <text class="elabel" x="446" y="324" text-anchor="start">plans · events · locks</text>
+    <!-- Prometheus scrapes Temporal's own metrics -->
+    <path class="edge g-obs" d="M430 214H437V196H634V224H662" marker-end="url(#pl-obs)"/>
+    <text class="elabel" x="535" y="192" text-anchor="middle">GET /metrics · 10 s</text>
     <!-- Grafana reads the rollout state over SQL, with an account that may only read -->
     <path class="edge g-wf" d="M620 240H626V340H776V324" marker-end="url(#pl-wf)"/>
     <text class="elabel" x="660" y="354">SQL, reads only</text>
     <text class="band hi" x="650" y="124">OBSERVABILITY</text>
     <rect class="cut ctl" x="650" y="130" width="230" height="200" rx="10"/>
-    <rect class="box" x="666" y="140" width="96" height="40" rx="8"/><rect class="bar g-obs" x="666" y="146" width="3" height="28" rx="1.5"/>
-    <text class="name" x="714" y="156" text-anchor="middle" style="font-size:11px">Temporal</text><text class="sub" x="714" y="171" text-anchor="middle">:9233 metrics</text>
-    <rect class="box" x="774" y="140" width="90" height="40" rx="8"/><rect class="bar g-obs" x="774" y="146" width="3" height="28" rx="1.5"/>
-    <text class="name" x="819" y="156" text-anchor="middle">Loki</text><text class="sub" x="819" y="171" text-anchor="middle">:3100 events</text>
+    <rect class="box" x="666" y="140" width="198" height="40" rx="8"/><rect class="bar g-obs" x="666" y="146" width="3" height="28" rx="1.5"/>
+    <text class="name" x="765" y="156" text-anchor="middle">Loki</text><text class="sub" x="765" y="171" text-anchor="middle">:3100 · events, logs</text>
     <rect class="box" x="666" y="214" width="198" height="40" rx="8"/><rect class="bar g-obs" x="666" y="220" width="3" height="28" rx="1.5"/>
     <text class="name" x="765" y="230" text-anchor="middle">Prometheus</text><text class="sub" x="765" y="245" text-anchor="middle">:9090</text>
     <rect class="box" x="666" y="280" width="198" height="40" rx="8"/><rect class="bar g-obs" x="666" y="286" width="3" height="28" rx="1.5"/>
     <text class="name" x="765" y="296" text-anchor="middle">Grafana</text><text class="sub" x="765" y="311" text-anchor="middle">:3000 · Prometheus, Loki, SQL</text>
-    <!-- Metrics: Temporal's to Prometheus to Grafana. Events: Loki directly to Grafana. -->
-    <path class="edge g-obs" d="M690 180V210" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="698" y="205">GET /metrics · 10 s</text>
+    <!-- Metrics: Prometheus to Grafana. Events: Loki directly to Grafana. -->
     <path class="edge g-obs" d="M690 254V276" marker-end="url(#pl-obs)"/>
     <text class="elabel" x="698" y="270">PromQL</text>
     <path class="edge g-obs" d="M846 180V190H878V266H846V276" marker-end="url(#pl-obs)"/>
@@ -95,13 +102,13 @@
     <text class="band hi" x="20" y="356">EACH SITE</text>
     <rect class="cut site" x="20" y="362" width="860" height="170" rx="10"/>
     <rect class="box" x="260" y="390" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="398" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="410" text-anchor="middle">Site agent</text><text class="sub" x="345" y="426" text-anchor="middle">rollout worker · Temporal</text>
+    <text class="name" x="345" y="410" text-anchor="middle">Rollout worker</text><text class="sub" x="345" y="426" text-anchor="middle">Temporal worker · :9301</text>
     <rect class="box" x="666" y="390" width="198" height="46" rx="8"/><rect class="bar g-img" x="666" y="398" width="3" height="30" rx="1.5"/>
     <text class="name" x="765" y="410" text-anchor="middle">Image cache</text><text class="sub" x="765" y="426" text-anchor="middle">nginx · HTTPS :8443</text>
     <rect class="box" x="450" y="470" width="170" height="46" rx="8"/><rect class="bar g-rf" x="450" y="478" width="3" height="30" rx="1.5"/>
     <text class="name" x="535" y="490" text-anchor="middle">BMCs</text><text class="sub" x="535" y="506" text-anchor="middle">10 emulated in QEMU</text>
     <rect class="box" x="666" y="470" width="198" height="46" rx="8"/><rect class="bar g-obs" x="666" y="478" width="3" height="30" rx="1.5"/>
-    <text class="name" x="765" y="490" text-anchor="middle">exporter + agent</text><text class="sub" x="765" y="506" text-anchor="middle">:9101 · Prometheus agent</text>
+    <text class="name" x="765" y="490" text-anchor="middle">collect worker + agent</text><text class="sub" x="765" y="506" text-anchor="middle">:9101 · a collect every 5 min</text>
     <!-- the event receiver: each BMC's EventService subscription posts its events to Vector, which writes them to Loki -->
     <rect class="box" x="40" y="470" width="170" height="46" rx="8"/><rect class="bar g-obs" x="40" y="478" width="3" height="30" rx="1.5"/>
     <text class="name" x="125" y="490" text-anchor="middle">Event receiver</text><text class="sub" x="125" y="506" text-anchor="middle">Vector · :8088 · auth</text>
@@ -110,7 +117,7 @@
     <path class="edge g-obs" d="M125 470V348H640V190H816V184" marker-end="url(#pl-obs)"/>
     <text class="elabel" x="133" y="414">events → Loki</text>
     <path class="edge g-wf" d="M345 252V386" marker-end="url(#pl-wf)"/>
-    <text class="elabel" x="352" y="300" text-anchor="start">work per wave</text>
+    <text class="elabel" x="338" y="300" text-anchor="end">tasks, polled · :7233</text>
     <path class="edge g-sec" d="M530 312V372H400V386" marker-end="url(#pl-sec)"/>
     <text class="elabel" x="465" y="367" text-anchor="middle">static login</text>
     <path class="edge g-img" d="M860 67H872V413H868" marker-end="url(#pl-img)"/>
@@ -119,8 +126,6 @@
     <text class="elabel" x="438" y="454" text-anchor="middle">Redfish: update · tasks · reset</text>
     <path class="edge g-img" d="M666 431H434" marker-end="url(#pl-img)"/>
     <text class="elabel" x="548" y="427" text-anchor="middle">file, to push it</text>
-    <path class="edge g-obs" d="M430 395H634V160H662" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="535" y="391" text-anchor="middle">PUT /metrics/job/rollout</text>
     <path class="edge g-obs" d="M430 413H640V190H816V184" marker-end="url(#pl-obs)"/>
     <text class="elabel" x="535" y="409" text-anchor="middle">POST /loki/api/v1/push</text>
     <path class="edge g-rf" d="M620 493H662" marker-end="url(#pl-rf)"/>

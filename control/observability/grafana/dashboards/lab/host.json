@@ -1,7 +1,7 @@
 {
  "uid": "lab-host",
  "title": "Lab · Host",
- "description": "One BMC, read by poller.py exporter: its firmware and what Redfish can update, the health of every component, its network interfaces and ports with their links, and every reading by where it lives in the Redfish tree, with its unit and thresholds.",
+ "description": "One BMC, read every 5 min by its site's collect worker: its firmware and what Redfish can update, the health of every component, its network interfaces and ports with their links, and every reading by where it lives in the Redfish tree, with its unit and thresholds.",
  "schemaVersion": 39,
  "editable": false,
  "time": {
@@ -1409,7 +1409,7 @@
     "uid": "loki"
    },
    "id": 41,
-   "description": "Each LogService's entries, at the BMC's Created time, read every 5 min by the site's exporter (poller.py); the Journal (OpenBMC) isn't read. A Gap line: the log wrapped or was cleared between two reads. Filter with Log, Severity and Search above",
+   "description": "Each LogService's entries, at the BMC's Created time, read every 5 min by the site's collect worker; the Journal (OpenBMC) isn't read. A Gap line: the log wrapped or was cleared between two reads. Filter with Log, Severity and Search above",
    "targets": [
     {
      "datasource": {

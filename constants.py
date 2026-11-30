@@ -59,7 +59,7 @@ IMAGES = CATALOG / "images.yaml"  # the firmware image files kept per model, com
 # The site's HTTPS image cache, which serves images.yaml's files under the same paths: the agent fetches each image it
 # needs into SPOOL, checks its sha256, and pushes it from there. Without one, the files are next to images.yaml
 IMAGE_CACHE = os.environ.get("IMAGE_CACHE")
-SPOOL = SITE / "spool"
+SPOOL = Path(os.environ.get("SPOOL") or SITE / "spool")  # a worker may keep its own, SPOOL
 CACHE_CA = SITE / "cache" / "tls.crt"  # the cache's certificate when it is self-signed, as the lab's
 ROLLOUT = SITE / "policy.yaml"  # how firmware rolls out on the site: canary, waves, gates
 # The rollout policy when the site has none, each value overridable in <site>/policy.yaml or by an option:
@@ -76,7 +76,12 @@ SCHEDULER_TIMEOUT = 24 * 3600  # seconds a drain may take to empty a host, or an
 TASK_TIMEOUT = 1800  # seconds an update task may run
 RETRY_AFTER = 30  # seconds before Loki or the state database is tried again after a failure
 REPO = Path(__file__).resolve().parent  # the repository: the worker runs in it, and a plan names its files relative to it
-TEMPORAL = os.environ.get("TEMPORAL", "127.0.0.1:7233")  # the workflow engine's frontend, the control plane's
+# How a Temporal client connects, its address, namespace and TLS per profile: worker.py's connect, TEMPORAL_CONFIG_FILE
+# unless given
+TEMPORAL_CONFIG = REPO / "control" / "temporal" / "temporal.toml"
+# The task queues, one per worker (worker.py): only a site's rollout worker reaches its BMCs to write, its collect
+# worker to read; the ingest is the control plane's
+QUEUE, READ_QUEUE, INGEST_QUEUE = f"site-{SITE.name}", f"site-{SITE.name}-read", "ingest"
 SNAPSHOTS = SITE / "snapshots"  # the latest crawl of each host, read by the views
 PREVIOUS = SNAPSHOTS / "previous"  # the crawl before it, for the diff view
 DMTF = "https://redfish.dmtf.org/schemas/v1/"
@@ -174,11 +179,10 @@ STYLE = {"OK": "green", "Enabled": "green", "Connected": "green", "Warning": "ye
 PLACEHOLDERS = {"", "-", "n/a", "na", "none", "unknown", "not available", "not specified", "default string",
                 "to be filled by o.e.m.", "system manufacturer", "system product name", "no dimm", "nil", "not present"}
 SEVERITY = {"Critical": 0, "Warning": 1}
-SUMMARY = ("Host", "Vendor", "Project", "Connection", "Resources", "Errors", "Seconds", "RedfishVersion",
-           "Manufacturer", "Model", "Health", "Error")
 # No answer at all, as opposed to an error answer: connection refused or dropped, TLS failure, timeout, retries used up.
 SILENT = (requests.ConnectionError, requests.Timeout, requests.exceptions.RetryError)
-# Faults the lab injects into an update (pipeline.py start --fault [HOST=]KIND), each where a real one would show
+# Faults the lab injects into an update (temporal_client_cli.py start --fault [HOST=]KIND), each where a real one
+# would show
 FAULTS = {"unhealthy": "the new firmware runs, then the post-check fails, as a health regression would",
           "rejected": "the payload is cut to 8 MiB on its way to the BMC, which refuses it",
           "silent-fail": "the BMC gets the running version's package as the target's: it takes it, the version stays",

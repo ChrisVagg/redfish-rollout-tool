@@ -1,0 +1,182 @@
+<svg viewBox="0 0 1100 760" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Temporal in this repository: one engine in the control plane, one worker per job, every worker connecting out to it. Control plane: the clients are make and temporal_client_cli.py (start, approve, cancel, plan, unlock, subscribe, ingest) and Temporal's CLI through make temporal; they reach the Temporal server 1.32.2 on its frontend, port 7233, namespace rollout, which keeps a closed workflow's history 30 days. The server holds the schedules (collect-lab and collect-prod every 5 minutes, subscribe-lab every hour, a run still going skips the next), the task queues (site-lab, site-lab-read, site-prod-read, ingest), and where each workflow is: its soak timers, pending approvals as Workflow Updates, cancels as signals, and who approved. Its own PostgreSQL keeps the histories, timers and visibility; its UI on port 8233 reads them, with its write actions hidden; Prometheus scrapes its metrics. The state database, PostgreSQL, keeps each pipeline's plan, every event and the host locks, written by the activities and read by Grafana. The ingest worker, on queue ingest, runs the Ingest workflow: download, the check in the sandbox with no network, a person's approval, the promotion into the SeaweedFS store; it reaches the sandbox and the store through the host's Docker socket. Lab site: the rollout worker on queue site-lab runs the Rollout and Subscribe workflows and the activities plan_stage, begin_stage, update_host (one per host, never retried), soak_check, record, end_stage and report, and the standalone activities unlock_hosts and subscribe_hosts; it is the only process that writes to a BMC, it writes plans, events and locks to the state database, and serves its metrics on port 9301. The lab's collect worker on queue site-lab-read runs the Collect workflow every 5 minutes: inventory from NetBox with a read-only token, collect_host once per BMC over kept sessions, write_views and drift_pipeline, which starts a Rollout on site-lab when firmware drifted from the baseline; and the standalone activity plan_view for make plan and make dry-run; it serves the BMCs' metrics on port 9101. The ten lab BMCs are OpenBMC GB200 NVL builds in QEMU. Prod site, read-only: only a collect worker, on queue site-prod-read, the same Collect with the drift off, plan_view, metrics on port 9102; it reads 21 BMCs with GET only. A Rollout: plan, approval, canary, approval, waves with a soak timer and a gate after each, report.">
+  <style>
+    .tp text { font-family: var(--mono, monospace); }
+    .tp .bg { fill: var(--bg-deep, #050708); }
+    .tp .box { fill: var(--surface, #0d1417); stroke: var(--line, #2a3538); }
+    .tp .inner { fill: var(--bg-deep, #050708); stroke: var(--line, #2a3538); }
+    .tp .name { fill: var(--fg, #e6f7fa); font-size: 12.5px; font-weight: 600; }
+    .tp .name.hi { fill: var(--teal, #00ffc8); }
+    .tp .sub { fill: var(--dim, #6f8f97); font-size: 10px; }
+    .tp .band { fill: var(--dim, #6f8f97); font-size: 9.5px; letter-spacing: .14em; }
+    .tp .band.hi { fill: var(--teal, #00ffc8); }
+    .tp .lbl { fill: var(--dim, #6f8f97); font-size: 10px; }
+    .tp .cut { fill: none; stroke: var(--line, #2a3538); stroke-width: 1; stroke-dasharray: 5 5; }
+    /* where a section runs: the control plane's blue, a site's amber, as in the other diagrams */
+    .tp .cut.ctl { stroke: #476da2; }
+    .tp .cut.site { stroke: #9e743c; }
+    .tp .edge { fill: none; stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .tp .key { fill: none; stroke-width: 2; }
+    .tp .elabel { fill: var(--fg, #e6f7fa); font-size: 10px; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
+    .tp .g-img { stroke: #00ffc8; } .tp .bar.g-img { fill: #00ffc8; stroke: none; }
+    .tp .g-rf { stroke: #ffb454; } .tp .bar.g-rf { fill: #ffb454; stroke: none; }
+    .tp .g-wf { stroke: #6ea8ff; } .tp .bar.g-wf { fill: #6ea8ff; stroke: none; }
+    .tp .g-st { stroke: #7cc977; } .tp .bar.g-st { fill: #7cc977; stroke: none; }
+    .tp .g-obs { stroke: #ff5c8a; } .tp .bar.g-obs { fill: #ff5c8a; stroke: none; }
+    @keyframes tp-flow { to { stroke-dashoffset: -18; } }
+    .tp .edge { animation: tp-flow 1.2s linear infinite; }
+    @media (prefers-reduced-motion: reduce) { .tp .edge { animation: none; } }
+  </style>
+  <defs>
+    <marker id="tp-img" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #00ffc8"/></marker>
+    <marker id="tp-rf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ffb454"/></marker>
+    <marker id="tp-wf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #6ea8ff"/></marker>
+    <marker id="tp-st" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #7cc977"/></marker>
+    <marker id="tp-obs" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ff5c8a"/></marker>
+  </defs>
+  <g class="tp">
+    <rect class="bg" x="0" y="0" width="1100" height="760" rx="12"/>
+    <text class="band hi" x="20" y="22">TEMPORAL · ONE ENGINE IN THE CONTROL PLANE, ONE WORKER PER JOB</text>
+    <text class="lbl" x="1080" y="22" text-anchor="end">every worker connects out to :7233 · nothing connects into a site</text>
+
+    <!-- ===== control plane ===== -->
+    <rect class="cut ctl" x="20" y="32" width="1060" height="334" rx="10"/>
+    <text class="band" x="36" y="50">CONTROL PLANE · ONE PER FLEET</text>
+
+    <!-- clients -->
+    <rect class="box" x="40" y="62" width="220" height="120" rx="8"/><rect class="bar g-wf" x="40" y="70" width="3" height="104" rx="1.5"/>
+    <text class="name" x="54" y="84">Clients</text>
+    <text class="sub" x="54" y="102">make → temporal_client_cli.py</text>
+    <text class="sub" x="54" y="116">start · approve · cancel</text>
+    <text class="sub" x="54" y="130">plan · unlock · subscribe</text>
+    <text class="sub" x="54" y="144">ingest</text>
+    <text class="sub" x="54" y="162">make temporal: Temporal's CLI</text>
+    <path class="edge g-wf" d="M260 122H296" marker-end="url(#tp-wf)"/>
+
+    <!-- colour key -->
+    <path class="key g-wf" d="M44 204h18"/><text class="lbl" x="70" y="207">Temporal tasks, gRPC :7233</text>
+    <path class="key g-rf" d="M44 218h18"/><text class="lbl" x="70" y="221">Redfish to a BMC</text>
+    <path class="key g-st" d="M44 232h18"/><text class="lbl" x="70" y="235">plans, events, locks</text>
+    <path class="key g-obs" d="M44 246h18"/><text class="lbl" x="70" y="249">metrics</text>
+    <path class="key g-img" d="M150 246h18"/><text class="lbl" x="176" y="249">images</text>
+
+    <!-- the server -->
+    <rect class="box" x="300" y="62" width="480" height="194" rx="8"/><rect class="bar g-wf" x="300" y="70" width="3" height="178" rx="1.5"/>
+    <text class="name hi" x="316" y="84">Temporal server 1.32.2</text>
+    <text class="sub" x="316" y="100">frontend :7233 · namespace rollout · a closed history kept 30 days</text>
+    <rect class="inner" x="316" y="112" width="140" height="132" rx="6"/>
+    <text class="name" x="326" y="132">Schedules</text>
+    <text class="sub" x="326" y="150">collect-lab · 5 min</text>
+    <text class="sub" x="326" y="164">collect-prod · 5 min</text>
+    <text class="sub" x="326" y="178">subscribe-lab · 1 h</text>
+    <text class="sub" x="326" y="196">a run still going</text>
+    <text class="sub" x="326" y="210">skips the next</text>
+    <rect class="inner" x="468" y="112" width="140" height="132" rx="6"/>
+    <text class="name" x="478" y="132">Task queues</text>
+    <text class="sub" x="478" y="150">site-lab</text>
+    <text class="sub" x="478" y="164">site-lab-read</text>
+    <text class="sub" x="478" y="178">site-prod-read</text>
+    <text class="sub" x="478" y="192">ingest</text>
+    <text class="sub" x="478" y="210">one per worker</text>
+    <rect class="inner" x="620" y="112" width="146" height="132" rx="6"/>
+    <text class="name" x="630" y="132">Keeps</text>
+    <text class="sub" x="630" y="150">where each run is</text>
+    <text class="sub" x="630" y="164">soak timers</text>
+    <text class="sub" x="630" y="178">approvals: Updates</text>
+    <text class="sub" x="630" y="192">cancels: signals</text>
+    <text class="sub" x="630" y="206">who approved</text>
+    <text class="sub" x="630" y="224">no BMC data</text>
+
+    <!-- the server's own parts -->
+    <rect class="box" x="820" y="62" width="240" height="56" rx="8"/><rect class="bar g-wf" x="820" y="70" width="3" height="40" rx="1.5"/>
+    <text class="name" x="834" y="84">Temporal PostgreSQL</text>
+    <text class="sub" x="834" y="102">histories · timers · visibility</text>
+    <path class="edge g-wf" d="M784 90H816" marker-start="url(#tp-wf)" marker-end="url(#tp-wf)"/>
+    <rect class="box" x="820" y="128" width="240" height="56" rx="8"/><rect class="bar g-wf" x="820" y="136" width="3" height="40" rx="1.5"/>
+    <text class="name" x="834" y="150">Temporal UI :8233</text>
+    <text class="sub" x="834" y="168">reads · write actions hidden</text>
+    <path class="edge g-wf" d="M820 156H784" marker-end="url(#tp-wf)"/>
+    <rect class="box" x="820" y="194" width="240" height="56" rx="8"/><rect class="bar g-obs" x="820" y="202" width="3" height="40" rx="1.5"/>
+    <text class="name" x="834" y="216">Prometheus</text>
+    <text class="sub" x="834" y="234">scrapes Temporal; sites' agents push</text>
+    <path class="edge g-obs" d="M820 222H784" marker-end="url(#tp-obs)"/>
+
+    <!-- what the activities write, and the ingest -->
+    <rect class="box" x="40" y="276" width="260" height="74" rx="8"/><rect class="bar g-st" x="40" y="284" width="3" height="58" rx="1.5"/>
+    <text class="name" x="54" y="298">State database</text>
+    <text class="sub" x="54" y="316">PostgreSQL · plans, events, locks</text>
+    <text class="sub" x="54" y="330">activities write it; Grafana reads</text>
+    <rect class="box" x="420" y="276" width="360" height="74" rx="8"/><rect class="bar g-wf" x="420" y="284" width="3" height="58" rx="1.5"/>
+    <text class="name" x="434" y="298">Ingest worker · queue ingest</text>
+    <text class="sub" x="434" y="316">Ingest: download → check → approval → promote</text>
+    <text class="sub" x="434" y="330">docker.sock: runs the sandbox, uploads to the store</text>
+    <path class="edge g-wf" d="M600 276V260" marker-end="url(#tp-wf)"/>
+    <rect class="box" x="840" y="276" width="220" height="74" rx="8"/><rect class="bar g-img" x="840" y="284" width="3" height="58" rx="1.5"/>
+    <text class="name" x="854" y="298">Sandbox · store</text>
+    <text class="sub" x="854" y="316">the check, with no network</text>
+    <text class="sub" x="854" y="330">SeaweedFS: approved images</text>
+    <path class="edge g-img" d="M780 313H836" marker-end="url(#tp-img)"/>
+
+    <!-- ===== lab site ===== -->
+    <rect class="cut site" x="20" y="392" width="700" height="308" rx="10"/>
+    <text class="band" x="36" y="408">LAB SITE</text>
+
+    <rect class="box" x="40" y="418" width="310" height="150" rx="8"/><rect class="bar g-rf" x="40" y="426" width="3" height="134" rx="1.5"/>
+    <text class="name" x="54" y="440">Rollout worker · site-lab</text>
+    <text class="sub" x="54" y="458">workflows: Rollout, Subscribe</text>
+    <text class="sub" x="54" y="474">plan_stage · begin_stage · update_host</text>
+    <text class="sub" x="54" y="488">soak_check · record · end_stage · report</text>
+    <text class="sub" x="54" y="502">standalone: unlock_hosts, subscribe_hosts</text>
+    <text class="sub" x="54" y="520">update_host: one per host, never retried</text>
+    <text class="sub" x="54" y="534">the only writer to a BMC</text>
+    <text class="sub" x="54" y="548">its metrics :9301</text>
+
+    <rect class="box" x="370" y="418" width="330" height="150" rx="8"/><rect class="bar g-rf" x="370" y="426" width="3" height="134" rx="1.5"/>
+    <text class="name" x="384" y="440">Collect worker · site-lab-read</text>
+    <text class="sub" x="384" y="458">workflow: Collect, every 5 min</text>
+    <text class="sub" x="384" y="474">inventory: NetBox, read-only token</text>
+    <text class="sub" x="384" y="488">collect_host: one per BMC, sessions kept</text>
+    <text class="sub" x="384" y="502">write_views · drift_pipeline</text>
+    <text class="sub" x="384" y="520">drift: starts a Rollout on site-lab</text>
+    <text class="sub" x="384" y="534">standalone: plan_view (make plan)</text>
+    <text class="sub" x="384" y="548">read-only · BMC metrics :9101</text>
+
+    <!-- the workers poll their queues; the rollout worker writes the record -->
+    <path class="edge g-wf" d="M325 418V260" marker-end="url(#tp-wf)"/>
+    <path class="edge g-wf" d="M395 418V260" marker-end="url(#tp-wf)"/>
+    <text class="elabel" x="360" y="380" text-anchor="middle">poll</text>
+    <path class="edge g-st" d="M170 418V354" marker-end="url(#tp-st)"/>
+    <text class="elabel" x="176" y="384">INSERT</text>
+
+    <rect class="box" x="40" y="604" width="660" height="76" rx="8"/><rect class="bar g-rf" x="40" y="612" width="3" height="60" rx="1.5"/>
+    <text class="name" x="54" y="626">10 lab BMCs · OpenBMC GB200 NVL in QEMU</text>
+    <text class="sub" x="54" y="644">collect: GET the whole Redfish tree every 5 min</text>
+    <text class="sub" x="54" y="658">rollout: the image push, the reset, the update's Task, after a person's approval</text>
+    <path class="edge g-rf" d="M195 568V600" marker-end="url(#tp-rf)"/>
+    <path class="edge g-rf" d="M535 568V600" marker-end="url(#tp-rf)"/>
+
+    <!-- ===== prod site ===== -->
+    <rect class="cut site" x="740" y="392" width="340" height="308" rx="10"/>
+    <text class="band" x="1064" y="408" text-anchor="end">PROD SITE · READ-ONLY</text>
+
+    <rect class="box" x="760" y="418" width="300" height="150" rx="8"/><rect class="bar g-rf" x="760" y="426" width="3" height="134" rx="1.5"/>
+    <text class="name" x="774" y="440">Collect worker · site-prod-read</text>
+    <text class="sub" x="774" y="458">workflow: Collect, every 5 min</text>
+    <text class="sub" x="774" y="474">inventory · collect_host</text>
+    <text class="sub" x="774" y="488">write_views</text>
+    <text class="sub" x="774" y="502">drift_pipeline: off</text>
+    <text class="sub" x="774" y="520">standalone: plan_view</text>
+    <text class="sub" x="774" y="534">no rollout worker: nothing writes</text>
+    <text class="sub" x="774" y="548">BMC metrics :9102</text>
+    <path class="edge g-wf" d="M800 418V244H784" marker-end="url(#tp-wf)"/>
+
+    <rect class="box" x="760" y="604" width="300" height="76" rx="8"/><rect class="bar g-rf" x="760" y="612" width="3" height="60" rx="1.5"/>
+    <text class="name" x="774" y="626">21 prod BMCs</text>
+    <text class="sub" x="774" y="644">GET only</text>
+    <text class="sub" x="774" y="658">iDRAC · iLO · AMI · Supermicro</text>
+    <path class="edge g-rf" d="M910 568V600" marker-end="url(#tp-rf)"/>
+
+    <!-- ===== the pipeline's shape ===== -->
+    <text class="band hi" x="20" y="726">A ROLLOUT, ONE WORKFLOW PER PIPELINE</text>
+    <text class="lbl" x="20" y="744">plan → approval → canary → approval → waves, a soak timer and a gate after each → report · a drift's Rollout waits for the same approvals</text>
+  </g>
+</svg>

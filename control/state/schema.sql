@@ -1,6 +1,6 @@
 -- The rollout state database: each pipeline's plan, every event of every pipeline, and a lock per host. PostgreSQL runs
 -- this file on its first start, into an empty volume, as the owner rollout. Three accounts: rollout, the owner (make
--- state and make unlock); redfish_rollout_sa, the sites' rollout workers'; grafana, Grafana's. Their passwords come from
+-- state); redfish_rollout_sa, the sites' rollout workers' (make unlock too); grafana, Grafana's. Their passwords come from
 -- control/state/.state.env. Temporal keeps where each pipeline's workflow is; this database keeps what it did
 \getenv rollout_sa_password REDFISH_ROLLOUT_SA_PASSWORD
 \getenv grafana_password GRAFANA_PASSWORD

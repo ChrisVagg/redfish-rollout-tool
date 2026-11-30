@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Bad firmware updates on the lab, to see what the rollout does with them: the pipeline for real, to the build the lab
-# doesn't run, with faults injected where real ones would show (pipeline.py start --fault [HOST=]KIND). The script
-# approves each stage as a person would, then checks how each host ended, from the pipeline's report. lab/policy.yaml
-# plans a canary (127.1.0.1), then waves of 3, then 6.
+# doesn't run, with faults injected where real ones would show (temporal_client_cli.py start --fault [HOST=]KIND).
+# The script approves each stage as a person would, then checks how each host ended, from the pipeline's report.
+# lab/policy.yaml plans a canary (127.1.0.1), then waves of 3, then 6.
 #
 #   silent-fail   The BMC takes the image and reports Completed, but the firmware doesn't change: it got the running
 #                 version's package as the target's. Post-check fails, the rollback reinstalls the version before.
@@ -71,14 +71,14 @@ printf '\n━━━ scenario %s: %s → %s%s ━━━\n' "$scenario" "$running"
 # The pipeline: started, then each stage approved once it waits for it, until it ends
 pipeline=pipeline-$(date -u +%Y%m%dT%H%M%SZ)
 report=lab/scenario/$pipeline.json
-result() { "$py" rollout.py report --pipeline "$pipeline" --save "$report" > /dev/null &&
+result() { "$py" temporal_client_cli.py report --pipeline "$pipeline" --save "$report" > /dev/null &&
            python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["result"])' "$report"; }
 status=0
 # shellcheck disable=SC2086
-"$py" pipeline.py start "Manager (BMC)" --pipeline "$pipeline" --scenario "$scenario" \
+"$py" temporal_client_cli.py start "Manager (BMC)" --pipeline "$pipeline" --scenario "$scenario" \
   --baseline lab/scenario/baseline.yaml --images "$catalog" ${faults[$scenario]} "$@" || status=$?
 while [ "$status" -eq 0 ] && [ "$(result)" = "awaiting approval" ]; do
-  "$py" pipeline.py approve --pipeline "$pipeline" || status=$?
+  "$py" temporal_client_cli.py approve --pipeline "$pipeline" || status=$?
 done
 result > /dev/null
 

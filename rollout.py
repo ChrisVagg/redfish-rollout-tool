@@ -1,6 +1,8 @@
-#!/usr/bin/env python3
 """Firmware rollout, in six steps: 1 plan and pre-flight (canary and waves), 2 drain when the reset touches the host,
 3 update, 4 reset what activates the new firmware, 5 post-check, 6 undrain, or roll back and then undrain.
+
+A library: the activities (activities.py) call it, and it knows nothing of Temporal. The plan runs in the site's
+collect worker, a standalone Temporal activity (temporal_client_cli.py plan, make plan, make dry-run), with plan() here:
 
   plan              One report per host, the hosts grouped by vendor (--hosts for some of them): the host's update
                     readiness, then every firmware component in rollout order (BMC, BIOS, the rest) with its
@@ -17,19 +19,17 @@ Pre-flight never updates without a way back and never goes down, or in an unknow
 the target version's image in the image catalog (file and sha256), and blocks a downgrade or an order it can't tell
 unless --allow-downgrade, and a component without a rollback path unless --accept-no-rollback.
 
-  report            The latest pipeline's report, or --pipeline NAME's, from the state database (STATE_DB): the
-                    verdict and, when it halted, why; what needs a person (host, why, next step); the versions, a
+  report            (temporal_client_cli.py report) The latest pipeline's report, or --pipeline NAME's, from the
+                    state database (STATE_DB): the verdict and, when it halted, why; what needs a person (host, why, next step); the versions, a
                     letter each; every host by wave with the wave's gate; the hosts the plan left out. --details adds
                     every host's steps with their evidence, --host one host's; --save FILE writes it all as JSON
                     (rollout-report/2) for services.
 
-The update itself, steps 2 to 6 wave by wave, is workflow.py's: a Temporal workflow per pipeline, which the site's
+The update itself, steps 2 to 6 wave by wave, is workflows.py's: a Temporal workflow per pipeline, which the site's
 worker runs with the functions here, a host's steps (run_host), its locks and events in the state database, the gates.
+Here too what the site's workers do around it: drift() finds what a pipeline is needed for, and subscribe() gives each
+writable host's EventService a subscription to the site's event receiver.
 
-  subscribe [--remove]
-                    Each host tagged writable gets one EventService subscription, its events posted to the site's
-                    receiver (EVENT_RECEIVER/events/<host>, Vector, which writes them to Loki), its credentials in the
-                    subscription's HttpHeaders. Run again it keeps what is there; --remove deletes ours.
 
 The site is the fleet: SITE=prod (the default) or SITE=lab. Its hosts are NetBox's site of that name (NETBOX_URL, read
 with NETBOX_TOKEN), its baseline and image catalog control/catalog/<site>/, and its folder holds its policy."""
@@ -56,7 +56,6 @@ from pathlib import Path
 
 import psycopg
 import requests
-import urllib3
 import yaml
 from rich.rule import Rule
 from rich.table import Column, Table
@@ -64,13 +63,13 @@ from rich.text import Text
 
 from constants import (ACTION_ROW, ACTIONS_ROW, BASELINE, CACHE_CA, DOTTED, FAILED_STATES, FAULTS, HOST_ROW,
                        IMAGE_CACHE, IMAGES, LEFT_OUT_ROW, NETBOX_URL, NEXT_STEP, PLAN_ROW, PREFLIGHT_ROW, PROPS,
-                       REPORT_SCHEMA, RESET_PREFERENCE, RETRY_AFTER, ROLLOUT, ROLLOUT_DEFAULTS, ROOT, RUNNING_STATES,
+                       REPO, REPORT_SCHEMA, RESET_PREFERENCE, RETRY_AFTER, ROLLOUT, ROLLOUT_DEFAULTS, ROOT, RUNNING_STATES,
                        SCHEDULER_TIMEOUT, SITE, SPOOL, STEP_ROW, STYLE, TASK_TIMEOUT, VERSIONS_ROW, WAVE_ROW)
-from helpers import (block, first_of, first_real, identity, label, link, norm, obj, of, output_options, reason, show,
-                     text, uri_of)
-from poller import (ab_bank, allowable, apply_time, entries, firmware, host_baseline, image_state, load_baseline,
+from helpers import (block, first_of, first_real, identity, label, link, load_catalog, norm, obj, of, reason, text,
+                     uri_of)
+from poller import (ab_bank, allowable, apply_time, entries, firmware, host_baseline, image_state,
                     load_servers, open_jobs, software_ids, update_targets, update_targets_of, updatable, ways_in)
-from redfish import call, login, logout, send, tunnel
+from redfish import call, login, logout, send, session, tunnel
 
 log = logging.getLogger("redfish")
 
@@ -124,12 +123,8 @@ def live_read(tunnel) -> dict[str, dict]:
 def read_host(server, tunnel) -> tuple[dict, float]:
     tunnel[2]["until"] = time.monotonic() + tunnel[2]["deadline"]
     try:
-        location = login(tunnel)
-        try:
+        with session(tunnel):
             found = live_read(tunnel)
-        finally:
-            if location:
-                logout(tunnel, location)
     except ConnectionAbortedError as e:  # raised by call(): 401, the deadline, or no answer max_failures times
         found = {ROOT: {"error": str(e)}}
     return found, time.time()
@@ -170,16 +165,6 @@ def resolve(found, key) -> str:
 
 
 # ---- Images: the files an update installs and a rollback reinstalls, kept in images.yaml ----
-
-# {model: {component: {version: {"file", "sha256"}}}} from images.yaml, all text; {} without it
-def load_images(path=IMAGES) -> dict:
-    """A component is a row name or SoftwareId:<id>, as in the baseline. file is a path relative to the site folder
-    for a multipart push, or a URL a BMC pulls with SimpleUpdate."""
-    try:
-        return yaml.load(Path(path).read_text(), Loader=yaml.BaseLoader) or {}
-    except FileNotFoundError:
-        return {}
-
 
 # The images.yaml entry for a version of a component on a model: under its row name, else its SoftwareId; None
 def image_for(images, found, model, component, version) -> dict | None:
@@ -240,12 +225,8 @@ def image_problems(file, sha256) -> tuple[str, ...]:
 def sha256_of(path) -> str | None:
     if not Path(path).is_file():
         return None
-    digest = hashlib.sha256()
     with open(path, "rb") as f:
-        # lambda: the next MiB of the file, b"" at its end
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 # The plan's input files that changed since it was approved, or are gone: its run refuses to start on any
@@ -566,9 +547,9 @@ def prepare(args) -> dict:
     if not servers:
         raise SystemExit(f"no host of NetBox site {SITE.name}"
                          + (f" matches --hosts {' '.join(args.hosts)}" if args.hosts else ""))
-    baselines, rollout = load_baseline(args.baseline), load_rollout(args)
+    baselines, rollout = load_catalog(args.baseline), load_rollout(args)
     policy = {"allow_downgrade": args.allow_downgrade, "accept_no_rollback": args.accept_no_rollback,
-              "images": load_images(args.images), "drain": rollout["drain"]}
+              "images": load_catalog(args.images), "drain": rollout["drain"]}
     tunnels = [tunnel(s) for s in servers]  # fails on missing credentials before any request
     with ThreadPoolExecutor(len(servers)) as pool:
         reads = list(pool.map(read_host, servers, tunnels))
@@ -590,7 +571,7 @@ def actor() -> str:
 
 # The git commit a catalog file was approved in: its last commit, by whom and when, and whether the file changed since.
 # None when git doesn't track it, as the lab's catalog, which the ingest writes
-def approval(path, repo=Path(__file__).parent) -> dict | None:
+def approval(path, repo=REPO) -> dict | None:
     git = lambda *a: subprocess.run(["git", "-C", str(repo), *a, "--", os.path.abspath(path)], capture_output=True,
                                     text=True, timeout=10).stdout.strip()
     try:
@@ -746,7 +727,7 @@ _save_lock = threading.Lock()
 # Add one event of a host's steps to the state database, which the record is and a host's state the latest of. Never
 # stops a host halfway through a flash: one that fails waits with the events after it; RETRY_AFTER later they all go
 # in, in order, on a new connection if the old one broke (the database restarted). state: {"db": a connection or None}.
-# What still waits at a host's end, pipeline.py's flush puts in once the database is back
+# What still waits at a host's end, activities.py's flush puts in once the database is back
 def save_event(state, event=None) -> None:
     with _save_lock:
         pending = state.setdefault("pending", [])
@@ -764,7 +745,7 @@ def save_event(state, event=None) -> None:
                         RETRY_AFTER)
 
 
-# ---- Run: steps 2 to 6 on one host; workflow.py runs them wave by wave ----
+# ---- Run: steps 2 to 6 on one host; workflows.py runs them wave by wave ----
 
 # One event of a host's steps: before an action its intent, after it its result
 def event(host, step, state, **detail) -> dict:
@@ -995,7 +976,7 @@ def after_checks(found, key, want, before) -> tuple[bool, list[dict], str]:
 # How the post-check knows the running version: the firmware reports it itself, "self-reported", unless the BMC
 # reports SPDM integrity for the component, a ComponentIntegrity that targets or protects one of its firmware inventory
 # entries or what they belong to (RelatedItem). That is only offered here: checking its signed measurements against the
-# release's reference values is production's (README.md, What needs to be done)
+# release's reference values is production's (docs/redfish.md, Standard features still to build)
 def evidence(found, component) -> str:
     docs = entries(found, component)
     mine = {uri_of(d) for d in docs} | {uri_of(i) for d in docs for i in d.get("RelatedItem") or []}
@@ -1170,6 +1151,11 @@ def versions_table(go, images) -> tuple[dict, Table | list]:
     return letter, block("Versions", VERSIONS_ROW, rows, expand=False)
 
 
+# The waves of a stage: the canary, or the waves after it
+def stage_waves(waves, stage) -> dict[str, list]:
+    return {name: hosts for name, hosts in waves.items() if (name == "canary") == (stage == "canary")}
+
+
 # The gate after a wave: any failure halts the canary, a strict wave, or a wave with a host that failed its soak; a
 # later wave halts when more than failure_rate of its hosts tried failed. states: the wave's hosts. Judged on its own,
 # a bad wave isn't diluted by the good ones before it; and as each wave before it passed, the stage's share stays
@@ -1288,8 +1274,8 @@ def gate_rule(gate) -> str:
 # The report of a pipeline, or of one run without a plan: how it ended and why, every host by wave with its gate, the
 # hosts the plan left out, totals, the fleet's versions before and after, and what needs a person
 def pipeline_report(plan, events, name, alive=None) -> dict:
-    """alive: False when Temporal says the pipeline's workflow is no longer running (pipeline.alive), so a stage
-    without an end, or an approval no one gave, stopped there: incomplete."""
+    """alive: False when Temporal says the pipeline's workflow is no longer running (temporal_client_cli.py's
+    alive), so a stage without an end, or an approval no one gave, stopped there: incomplete."""
     runs = [e for e in events if e["host"] == "-"]
     starts = [e for e in runs if e["step"] == "run" and e["state"] == "start"]
     gates = {e["wave"]: e for e in runs if e["step"] == "gate"}
@@ -1507,8 +1493,10 @@ def host_tables(d) -> list:
                   caption=caption, caption_justify="left") or Text(f"{title}: no steps recorded · {caption}")]
 
 
-# Report: a pipeline's report from its plan and events in the state database, the site's newest pipeline by default
-def report(args) -> list:
+# Report: a pipeline's report from its plan and events in the state database, the site's newest pipeline by default.
+# alive(name): whether its workflow still runs, as Temporal says (temporal_client_cli.py's), so a stage it never ended
+# reads incomplete
+def report(args, alive) -> list:
     with state_db() as db:
         name = args.pipeline or (db.execute("SELECT max(pipeline) FROM plans WHERE site = %s",
                                             (SITE.name,)).fetchone() or [None])[0]
@@ -1516,8 +1504,7 @@ def report(args) -> list:
     if not plan:
         raise SystemExit(f"nothing to report: {f'no plan of {name}' if name else f'no pipeline of {SITE.name}'} in "
                          "the state database")
-    import pipeline  # Temporal, for whether the pipeline's workflow still runs; it imports this module
-    doc = pipeline_report(plan, events, name, pipeline.alive(name))
+    doc = pipeline_report(plan, events, name, alive(name))
     if args.save:
         Path(args.save).write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
     return render(doc, details=args.details, host=args.host)
@@ -1531,7 +1518,6 @@ def fault_spec(value) -> tuple[str, str]:
     return host or "*", kind
 
 
-# Parse the command, run it, print what it returns and write the files asked for
 # ---- BMC events: each writable host's EventService posts its events to the site's receiver (Vector, then Loki) ----
 
 # One BMC's subscription to destination: kept when it is there, else made, with the receiver's credentials in its
@@ -1556,13 +1542,14 @@ def subscription(t, destination, headers, remove=False) -> tuple[str, str]:
     return f"refused: {status} {reason(text(obj(body.get('error')).get('message')))}", "-"
 
 
-# Subscribe each host of the site tagged writable to the site's event receiver, EVENT_RECEIVER/events/<host>: run
-# again, it keeps what is there; --remove deletes ours. A subscription is a write to the BMC, so a host NetBox doesn't
-# tag writable is never touched, as with run --yes
-def subscribe(args) -> list:
-    receiver, password = os.environ.get("EVENT_RECEIVER", "").rstrip("/"), os.environ.get("EVENT_PASSWORD", "")
+# Subscribe each host of the site tagged writable to the site's event receiver, receiver/events/<host>: run again, it
+# keeps what is there; remove deletes ours. A subscription is a write to the BMC, so a host NetBox doesn't tag writable
+# is never touched, as with a pipeline. The receiver's credentials from EVENT_USERNAME and EVENT_PASSWORD, never an
+# input: Temporal keeps an activity's input. (host, what was done, the subscription) per host
+def subscribe(receiver, remove=False) -> list[tuple[str, str, str]]:
+    receiver, password = receiver.rstrip("/"), os.environ.get("EVENT_PASSWORD", "")
     if not receiver or not password:
-        raise SystemExit("EVENT_RECEIVER and EVENT_PASSWORD aren't set: make subscribe sets them, on the lab only")
+        raise SystemExit("the receiver or EVENT_PASSWORD isn't set: make subscribe sets them, on the lab only")
     token = base64.b64encode(f"{os.environ.get('EVENT_USERNAME', 'bmc-events')}:{password}".encode()).decode()
     rows = []
     for server in load_servers():
@@ -1570,18 +1557,30 @@ def subscribe(args) -> list:
             rows.append((server["host"], "skipped: not tagged writable", "-"))
             continue
         t = tunnel(server)
-        location = login(t)
-        try:
+        with session(t):
             rows.append((server["host"], *subscription(t, f"{receiver}/events/{server['host']}",
-                                                       {"Authorization": f"Basic {token}"}, args.remove)))
-        finally:
-            if location:
-                logout(t, location)
-    args.exit_code = int(any(row[1].startswith(("refused", "no ")) for row in rows))
-    return [block(f"EventService subscriptions to {receiver}", ("Host", "Done", "Subscription"), rows)]
+                                                       {"Authorization": f"Basic {token}"}, remove)))
+    return rows
 
 
-# Step 1's options, shared by plan and pipeline.py start
+# Each component whose baseline some of the site's hosts don't run, from the collect's snapshots: {component: [hosts]},
+# the BMC first, then the BIOS, then the rest, as a rollout goes. Only what Redfish can update: an in-band component is
+# never a pipeline's. What a drift pipeline is planned for; its pre-flight then says go, skip or block per host
+def drift(snaps, baselines) -> dict[str, list[str]]:
+    behind = {}
+    for snap in snaps:
+        found = snap["resources"]
+        if "error" in found.get(ROOT, {}):
+            continue
+        model, running, targets = " ".join(identity(found)), firmware(found), update_targets(found)
+        for component, want in host_baseline(baselines.get(model) or {}, software_ids(found)).items():
+            if component in targets and running.get(component, (None,))[0] not in (None, want):
+                behind.setdefault(component, []).append(snap["host"])
+    order = {"Manager (BMC)": 0, "System BIOS": 1}
+    return dict(sorted(behind.items(), key=lambda kv: (order.get(kv[0], 2), kv[0])))
+
+
+# Step 1's options, shared by temporal_client_cli.py's plan and start
 def plan_options() -> argparse.ArgumentParser:
     c = argparse.ArgumentParser(add_help=False)
     c.add_argument("--baseline", default=BASELINE, help="the approved versions [<site>/baseline.yaml]")
@@ -1598,41 +1597,3 @@ def plan_options() -> argparse.ArgumentParser:
     c.add_argument("--accept-no-rollback", action="store_true",
                    help="also plan a component with no backup image and no image of its running version")
     return c
-
-
-# Logs in UTC, like the events and the reports, without urllib3's noise
-def setup_logging() -> None:
-    logging.Formatter.converter = time.gmtime
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s UTC %(levelname)s %(message)s")
-    logging.getLogger("urllib3").setLevel(logging.ERROR)
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = p.add_subparsers(dest="command", required=True, metavar="command")
-    c = plan_options()
-    pl = commands.add_parser("plan", parents=[output_options(), c], help="step 1: pre-flight, waves and the dry "
-                                                                         "run, read-only")
-    pl.add_argument("component", nargs="?", help='a row name of the firmware view and baseline.yaml, e.g. "Manager '
-                                                 '(BMC)", or SoftwareId:<id>; without one, a report per host')
-    pl.set_defaults(run=plan)
-    rp = commands.add_parser("report", parents=[output_options()],
-                             help="a pipeline's report, from the state database [the site's newest pipeline]")
-    rp.add_argument("--pipeline", metavar="NAME", help="the pipeline, pipeline-<time> [the newest]")
-    rp.add_argument("--save", metavar="FILE", help=f"also write the report as JSON ({REPORT_SCHEMA}), for services")
-    rp.add_argument("--details", action="store_true", help="every host's steps, with their evidence")
-    rp.add_argument("--host", help="one host's steps only")
-    rp.set_defaults(run=report)
-    s = commands.add_parser("subscribe", parents=[output_options()],
-                            help="each writable host's EventService to the site's event receiver (EVENT_RECEIVER)")
-    s.add_argument("--remove", action="store_true", help="delete our subscriptions instead")
-    s.set_defaults(run=subscribe)
-    args = p.parse_args()
-    setup_logging()
-    show(args.run(args), args)
-    sys.exit(getattr(args, "exit_code", 0))
-
-
-if __name__ == "__main__":
-    main()

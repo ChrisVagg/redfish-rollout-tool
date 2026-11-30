@@ -1,7 +1,10 @@
+# ---- Basic HTTP functionalities for redfish standard ------- #
+
 import logging
 import os
 import sys
 import time
+from contextlib import contextmanager
 from urllib.parse import urljoin
 
 import requests
@@ -15,13 +18,13 @@ log = logging.getLogger("redfish")
 REFUSED = "401 Unauthorized: wrong credentials, or the session ended"  # why a crawl stopped on a 401
 
 
-# ---- Connection: one persistent HTTPS connection per BMC; every call goes over it ----
+# ---- Connection: one persistent HTTPS connection per BMC; every HTTP call reuses it ----
 
 # A keep-alive HTTPS connection to one BMC with Basic auth, and the limits of its crawl
 def tunnel(server) -> tuple[requests.Session, str, dict]:
     session = requests.Session()
     try:
-        session.auth = (os.environ[server["username_env"]], os.environ[server["password_env"]])
+        session.auth = (os.environ[server["username_env"]], os.environ[server["password_env"]]) 
     except KeyError as e:
         sys.exit(f"{server['host']}: env var {e} not set: run it through make (make help), or export it first")
     session.verify = server["verify"]
@@ -35,9 +38,6 @@ def tunnel(server) -> tuple[requests.Session, str, dict]:
 
 # GET one resource over the BMC's connection; a failed GET comes back as {"error": reason} for the report
 def call(tunnel, uri) -> dict:
-    """Raises ConnectionAbortedError, which stops the crawl of this host, past the host's deadline, when this is the
-    max_failures-th request in a row without an answer, or on a 401: every further request would be another failed
-    login, and BMCs lock the account after a few."""
     session, base, limits = tunnel
     if time.monotonic() > limits["until"]:
         raise ConnectionAbortedError(f"stopped at the {limits['deadline']}s deadline")
@@ -63,8 +63,6 @@ def call(tunnel, uri) -> dict:
 
 # Swap Basic auth for a Redfish session token; returns the session URI to log out, or None
 def login(tunnel) -> str | None:
-    """iDRAC re-checks the password on every Basic-auth request (~4s each), a token costs one login. On None,
-    Basic auth stays."""
     session, base, limits = tunnel
     uri = obj(obj(call(tunnel, ROOT).get("Links")).get("Sessions")).get("@odata.id")  # None: unreachable, discover says
     if not uri:
@@ -89,6 +87,17 @@ def logout(tunnel, location) -> None:
         session.delete(urljoin(base, location), timeout=limits["timeout"])
     except requests.RequestException as e:
         log.warning("%s: logout: %s", base, reason(str(e)))
+
+
+# A Redfish session for the block: logged in at its start, out at its end whatever happens; Basic auth without one
+@contextmanager
+def session(tunnel):
+    location = login(tunnel)
+    try:
+        yield
+    finally:
+        if location:
+            logout(tunnel, location)
 
 
 # One HTTP request with its status: (status, headers, JSON body); status 0 when the BMC doesn't answer

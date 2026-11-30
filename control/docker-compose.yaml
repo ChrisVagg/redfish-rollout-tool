@@ -103,6 +103,33 @@ services:
     volumes: ["./ingest:/ingest:ro"]
     command: [bash, -c, "/ingest/verify-fw-package.sh /ingest/staging/*.tar"]
 
+  # The ingest's Temporal worker (worker.py ingest): it runs the Ingest workflow's three steps, the scripts of
+  # ingest/, and never opens a package itself, the sandbox does. It starts the sandbox and uploads into the store
+  # through the host's Docker, so it has its socket: root on the host, which is why it's a worker of the control plane,
+  # never a site's, and runs only the scripts in the repository. The repository at its own path, as Docker resolves the
+  # sandbox's and the store's mounts on the host; as the account make runs as (INGEST_USER, with the socket's group),
+  # so what it writes, the downloads and the lab's catalog, is that account's. make control-up starts it, once
+  # Temporal's namespace is there
+  ingest-worker:
+    build:
+      context: ..
+      dockerfile_inline: |
+        FROM python:3.11-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+        COPY --from=docker:29.9.2-cli /usr/local/bin/docker /usr/local/bin/
+        COPY --from=docker:29.9.2-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/
+        COPY requirements.txt /tmp/
+        RUN pip install --no-cache-dir -r /tmp/requirements.txt
+    profiles: [ingest]
+    restart: unless-stopped
+    entrypoint: [python, worker.py, ingest]
+    stop_grace_period: 1h
+    user: "${INGEST_USER:?}"
+    working_dir: "${REPO_DIR:?}"
+    environment: [TEMPORAL_PROFILE=control, SITE=lab, HOME=/tmp, REPO_DIR, INGEST_USER]
+    volumes: ["${REPO_DIR}:${REPO_DIR}", "/var/run/docker.sock:/var/run/docker.sock"]
+    depends_on: {temporal: {condition: service_healthy}}
+
   # The approved store, SeaweedFS: the ingest (make control-up) uploads a package into its bucket firmware only once the
   # sandbox verified it. It keeps the only copy, and allows anonymous reads only: what each site's image cache fetches
   store:
@@ -117,7 +144,7 @@ services:
       interval: 5s
       retries: 2
 
-  # Temporal, the workflow engine: one workflow per pipeline (workflow.py), which a site's worker runs. It keeps where
+  # Temporal, the workflow engine: one workflow per pipeline (workflows.py), which a site's worker runs. It keeps where
   # each one is, so a pipeline outlives a restart of its worker or of Temporal itself: the soak timer keeps its
   # length, an approval waits for days. Its own PostgreSQL, apart from the state database: Temporal's schema is its
   # own, set up and upgraded with the server by temporal-schema
@@ -181,7 +208,7 @@ services:
     image: prom/prometheus:v3.15.0
     restart: unless-stopped
     network_mode: host
-    # the admin API deletes a pipeline's history (README.md, Observability); the remote-write receiver takes the agents'
+    # the admin API deletes a pipeline's history (docs/grafana.md); the remote-write receiver takes the agents'
     # samples. Both on 127.0.0.1 only. Samples are kept 30 days, as Loki keeps its events
     command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus,
               --storage.tsdb.retention.time=30d,

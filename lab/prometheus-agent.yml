@@ -1,8 +1,9 @@
-# The lab site's Prometheus agent (site/docker-compose.yaml): scrapes the site's exporter and rollout worker and pushes
+# The lab site's Prometheus agent (site/docker-compose.yaml): scrapes the site's collect worker (the BMCs' metrics) and rollout worker and pushes
 # every sample to the control plane's Prometheus, so the control plane never connects into the site
 global:
   scrape_interval: 10s
 scrape_configs:
+  # the BMCs' metrics, as the collect worker's last read of each made them, every 5 min
   - job_name: redfish
     static_configs: [{targets: ["127.0.0.1:9101"], labels: {site: lab}}]
   # Temporal's worker metrics, and rollout_host_updating{host}: 1 while a host's update steps run

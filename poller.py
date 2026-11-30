@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Redfish fleet report: one collector, several views.
+"""Redfish fleet report: the views of the site's snapshots, and how the collect reads the BMCs.
 
-  collect                   Crawl every BMC once, in parallel: one persistent HTTPS connection (tunnel) per BMC,
-                            the Redfish tree discovered recursively from /redfish/v1 (every link except logs,
-                            sessions, accounts and the like). Saves one snapshot per host in <site>/snapshots and
-                            prints the connection summary. The views below read the snapshots, not the BMCs.
+The BMCs are read only by the site's collect, a Temporal workflow on a schedule (workflow.Collect, run by the site's
+collect worker, worker.py read): every 5 minutes, each BMC's whole Redfish tree, discovered recursively from
+/redfish/v1 (every link except logs, sessions, accounts and the like), over one persistent HTTPS connection and one
+session kept across reads (Reader here). Each read becomes the host's snapshot in <site>/snapshots, its metrics, which
+the worker serves for Prometheus (Served), and its BMC's new log entries, sent to Loki. The views below read the
+snapshots, not the BMCs; the collect writes them all to <site>/reports too.
+
   health                    What is broken right now: per host the component health counts, then every component
                             that is not OK, every job or task that failed or hasn't finished, and every failed
                             request, worst first.
@@ -21,53 +24,43 @@
   oem [--model M]           Each model's vendor extensions per BMC firmware version: Oem properties and actions,
                             resources only an Oem link leads to, resources refused with 403; those whose name is
                             about jobs, updates, banks or staging first. Discovery only: no update depends on them.
-  exporter                  Crawl every BMC each --interval and serve the readings, health, firmware and BMC
-                            resources as Prometheus metrics on --listen. One session per BMC, kept across crawls;
-                            a host whose fresh login is refused is not asked again until its NetBox entry changes.
-                            Each --log-interval, over the same session, the new entries of every LogService go to
-                            Loki (LOKI), and each log's size to Prometheus. Each --inventory-interval it reads NetBox
-                            again, with its read-only account: a host added is read from then on, one removed is no
-                            longer read or served, one whose entry changed is read as NetBox has it now.
   detail HOST               Everything about one host: inventory, services, actions, health and telemetry. A
                             reading's unit comes from the BMC's MetricDefinitions, else the DMTF JSON Schema of the
                             resource (downloaded once into ./schemas), else the resource itself (ReadingUnits).
 
-The site is the fleet the poller reads: SITE=prod (the default) or SITE=lab. Its hosts are NetBox's site of that name
-(NETBOX_URL, read with NETBOX_TOKEN), and its folder holds the snapshots."""
+The site is the fleet: SITE=prod (the default) or SITE=lab. Its hosts are NetBox's site of that name (NETBOX_URL,
+read with NETBOX_TOKEN, the collect worker's read-only account), and its folder holds the snapshots."""
 import argparse
 import json
 import logging
 import os
 import re
-import signal
 import sys
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from math import inf
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import requests
-import urllib3
-import yaml
+from prometheus_client import CollectorRegistry, start_http_server
+from prometheus_client.metrics_core import Metric
 from rich.console import Group
 from rich.rule import Rule
-from rich.table import Column, Table
+from rich.table import Table
 from rich.text import Text
 
 from constants import (ACCOUNT, ACTION, ALLOWED, BASELINE, CAPABILITIES_ROW, CHASSIS, COMPLIANCE_ROW, CONNECTION,
                        CRITICAL, DMTF, FIELDS, FW_PARTS, INVENTORY_ROW, JOBS_ROW, JOB_TYPES, KIND, LIMIT, LINK, LINKS,
                        LOG_BUDGET, LOG_HISTORY, LOG_LATE, LOG_OWNERS, LOG_SKEW, LOG_SKIP, MANAGER, NETBOX_URL,
-                       NETWORK_PORT, OEM_PATH, OEM_ROW, PREVIOUS, PROPS, READINGS, ROOT, SCHEMAS, SENSORS, SERVICE, SEVERITY, SITE, SKIP, STATUS_LEAF, SUMMARY, SYSTEM, TELEMETRY_ROW, TEMPLATES,
+                       NETWORK_PORT, OEM_PATH, OEM_ROW, PREVIOUS, PROPS, READINGS, ROOT, SCHEMAS, SENSORS, SERVICE, SEVERITY, SITE, SKIP, STATUS_LEAF, SYSTEM, TELEMETRY_ROW, TEMPLATES,
                        THRESHOLD, UPDATE_HINTS, VOLATILE, WILDCARD)
 from helpers import (at, block, choose, connection, details, discrete, first_of, first_real, identity, items, label,
                      link, load, named, norm, obj, of, output_options, per_host, pick, pointer, previous, properties,
-                     reachable, real, reason, rollup, rtype, sample, show, snapshot_path, tally, text, uri_of)
+                     load_catalog, reachable, real, reason, rollup, rtype, sample, setup_logging, show, snapshot_path, tally, text, uri_of)
 from redfish import REFUSED, call, login, logout, tunnel
 
 log = logging.getLogger("redfish")
@@ -331,28 +324,8 @@ def report(server, found) -> Group:
     return Group(Rule(Text("Host " + " · ".join(label(server)), style="bold")), *filter(None, parts))
 
 
-# One row of the collect summary: connection, resources, errors and identity of a host
-def summary(server, found, seconds) -> tuple[str, ...]:
-    root = found.get(ROOT, {})
-    errors = [d.get("error", "no @odata.type") for _, d in of(found, "(untyped)")]
-    return (*label(server), connection(server), str(len(found)), str(len(errors)), f"{seconds:.1f}",
-            text(root.get("RedfishVersion")), *identity(found), rollup(found),
-            server.get("stopped") or next(iter(errors), "-"))
-
-
-# The collect summary table, with the fleet totals as caption
-def overview(rows) -> Table | list:
-    col = {h: [r[i] for r in rows] for i, h in enumerate(SUMMARY)}
-    connected, stopped = col["Connection"].count("Connected"), col["Connection"].count("Stopped")
-    caption = (f"{len(rows)} HOSTs · {connected} connected · {stopped} stopped · "
-               f"{len(rows) - connected - stopped} failed · "
-               f"{sum(map(int, col['Resources']))} resources · {sum(map(int, col['Errors']))} request errors")
-    return block("Summary", SUMMARY, rows, caption=caption, caption_justify="left")
-
-
-# Crawl one host into its snapshot file; the snapshot before it moves to PREVIOUS for the diff view
-def snapshot(server, tunnel) -> dict:
-    found, seconds, stopped = crawl(server, tunnel)
+# One host's crawl as its snapshot file; the snapshot before it moves to PREVIOUS for the diff view
+def save_snapshot(server, found, seconds, stopped) -> dict:
     log.info("%s: %d resources in %.0fs", server["host"], len(found), seconds)
     snap = {"host": server["host"], "vendor": server.get("vendor", "-"), "project": server.get("project", "-"),
             "collected": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seconds": seconds,
@@ -365,17 +338,12 @@ def snapshot(server, tunnel) -> dict:
     return snap
 
 
-# One crawl of a host: (resources, seconds, why it stopped); keep reuses the tunnel's session
-def crawl(server, tunnel, deadline=None, keep=False) -> tuple[dict, float, str | None]:
+# One crawl of a host over the tunnel's session: (resources, seconds, why it stopped)
+def crawl(server, tunnel) -> tuple[dict, float, str | None]:
     start, found, stopped = time.monotonic(), {}, None
-    tunnel[2].update(until=start + min(tunnel[2]["deadline"], deadline or tunnel[2]["deadline"]), failures=0)
+    tunnel[2].update(until=start + tunnel[2]["deadline"], failures=0)
     try:
-        location = None if keep else login(tunnel)
-        try:
-            discover(tunnel, ROOT, found)
-        finally:
-            if location:
-                logout(tunnel, location)
+        discover(tunnel, ROOT, found)
     except ConnectionAbortedError as e:
         stopped = str(e)
         log.warning("%s: %s", server["host"], stopped)
@@ -425,16 +393,6 @@ def load_servers(url=NETBOX_URL, site=SITE.name) -> list[dict]:
     return servers
 
 
-# Crawl every BMC in parallel, snapshot each host and return the summary table
-def collect(args) -> list:
-    if not (servers := load_servers()):
-        raise SystemExit(f"no BMC in NetBox site {SITE.name}: its hosts are added in NetBox (README.md, Production)")
-    tunnels = [tunnel(server) for server in servers]
-    with ThreadPoolExecutor(len(servers)) as pool:
-        snaps = list(pool.map(snapshot, servers, tunnels))
-    return [overview(per_host(lambda s: summary(s, s["resources"], s["seconds"]), snaps))]
-
-
 # The firmware inventory entries a component's update touches; for BIOS and BMC, those linked to it
 def entries(found, component) -> list[dict]:
     groups = inventory_groups(found)
@@ -482,7 +440,7 @@ def ways_in(found, component, url=None) -> tuple[str, str]:
 
 # When an update's image is applied (@Redfish.OperationApplyTime): OnStartUpdateRequest when the UpdateService offers
 # StartUpdate (v1_11_0), which applies only images uploaded with it, then called before the reset; else OnReset, the
-# reset applying it. The rollout updates by it and the exporter publishes it, so the dashboards show what an update does
+# reset applying it. The rollout updates by it and the collect publishes it, so the dashboards show what an update does
 def apply_time(found) -> str:
     actions = obj(first_of(found, "UpdateService").get("Actions"))
     return "OnStartUpdateRequest" if obj(actions.get("#UpdateService.StartUpdate")).get("target") else "OnReset"
@@ -623,7 +581,7 @@ def exposition(server, found, seconds) -> list[str]:
                           pull=pull, ab_bank=ab_bank(found, component),
                           apply_time=when if component in targets else "-"))
     # Each part whose integrity the BMC reports (ComponentIntegrity: SPDM or TPM), with the BMC's own verdict on its
-    # identity; nothing here checks its signed measurements (README.md, What needs to be done: SPDM attestation)
+    # identity; nothing here checks its signed measurements (docs/redfish.md, Standard features still to build: SPDM attestation)
     for uri, d in of(found, "ComponentIntegrity"):
         kind = text(d.get("ComponentIntegrityType"))
         verdict = obj(obj(d.get(kind)).get("IdentityAuthentication")).get("VerificationStatus")
@@ -645,7 +603,7 @@ def exposition(server, found, seconds) -> list[str]:
     return out
 
 
-# ---- The BMC's logs: each LogService's new entries to Loki, a pass every --log-interval ----
+# ---- The BMC's logs: each LogService's new entries to Loki, a pass after each read of the BMC ----
 
 # A LogEntry's Created as a time; None when the BMC gives none or no valid one
 def created(entry) -> datetime | None:
@@ -724,7 +682,7 @@ def in_loki(url, host, log_uri, since) -> tuple[dict[str, Any], datetime | None]
 
 # One pass over a host's logs: what is new goes to Loki, a stream per log and severity, each entry at its Created on
 # our clock. The samples of its logs come back. state is the host's, kept across passes: per log what was read and the
-# newest sent, which the exporter keeps in its state file for a restart. A log's first read without it begins from
+# newest sent, which the collect worker keeps in its state file for a restart. A log's first read without it begins from
 # what Loki has of it; its refusals are what Loki has already. Only a later pass's refusals are lost entries
 def read_logs(server, tunnel, found, state, loki) -> list[str]:
     host, start, now = server["host"], time.monotonic(), datetime.now(timezone.utc)
@@ -745,7 +703,7 @@ def read_logs(server, tunnel, found, state, loki) -> list[str]:
             if service.get("Id") in LOG_SKIP or not entries:
                 continue
             name, known = text(named(service)), state["logs"].get(uri)
-            if known is None:  # the first read since the exporter started: from what Loki has of the history
+            if known is None:  # the first read since the worker started: from what Loki has of the history
                 try:
                     seen, newest = in_loki(loki, host, uri, history)
                 except (requests.RequestException, ValueError, KeyError) as e:
@@ -829,166 +787,108 @@ def save_log_state(folder, host, logs) -> None:
     path.with_suffix(".tmp").replace(path)
 
 
-# The BMCs the exporter reads, kept equal to the inventory: a thread per host calling read(server) every interval, its
-# latest samples in samples(). apply(servers) starts a host added, stops one removed and drops its samples, and starts
-# one whose entry changed again, as NetBox has it now, once its old thread ended: one BMC is never read twice at once.
-# done(host) runs as a stopped host's thread ends
-class Readers:
-    def __init__(self, read, interval, done=lambda host: None) -> None:
-        self.read, self.interval, self.done = read, interval, done
-        self.parts, self.threads, self.lock = {}, {}, threading.Lock()
+# ---- Reading the BMCs: the collect worker's, one process across the collect's runs (activities.py) ----
 
-    # The inventory as NetBox has it now: (hosts added, removed, whose entry changed)
-    def apply(self, servers) -> tuple[list[str], list[str], list[str]]:
-        new = {s["host"]: s for s in servers}
-        added = [h for h in new if h not in self.threads]
-        removed = [h for h in self.threads if h not in new]
-        changed = [h for h in new if h in self.threads and self.threads[h][0] != new[h]]
-        for host in removed:
-            self.threads.pop(host)[1].set()
-            with self.lock:
-                self.parts.pop(host, None)
-        for host in added + changed:
-            old, stop = self.threads.get(host), threading.Event()
-            if old:
-                old[1].set()
-            thread = threading.Thread(target=self.watch, args=(new[host], stop, old and old[2]), daemon=True)
-            self.threads[host] = (new[host], stop, thread)
-            thread.start()
-        return added, removed, changed
+# How the collect worker reads its site's BMCs: one session per BMC kept across reads, as a login per read adds a log
+# entry on some BMCs (an iLO logs every login); a 401 on a kept session logs in again, and a fresh login refused isn't
+# tried again until the host's NetBox entry changes, as BMCs lock the account after a few failures. After each crawl,
+# the BMC's new log entries go to Loki (LOKI), where its reads stand kept in log_state across restarts. interval:
+# seconds between two reads of a host; a session the BMC ends sooner is logged out at once
+class Reader:
+    def __init__(self, interval, log_state=None) -> None:
+        self.interval, self.log_state, self.loki = interval, log_state, os.environ.get("LOKI")
+        self.sessions, self.refused, self.logs = {}, {}, {}
+        if not self.loki:
+            log.warning("LOKI isn't set, so the BMCs' logs aren't read")
 
-    # One host, read every interval until it's stopped; a changed entry's thread first waits for the old one's end
-    def watch(self, server, stop, after) -> None:
-        if after:
-            after.join()
-        while not stop.is_set():
-            start = time.monotonic()
-            samples = self.read(server)
-            with self.lock:  # a host stopped meanwhile isn't served again
-                if not stop.is_set():
-                    self.parts[server["host"]] = samples
-            stop.wait(max(0.0, self.interval - (time.monotonic() - start)))
-        self.done(server["host"])
-
-    def samples(self) -> list[str]:
-        with self.lock:
-            return [x for part in self.parts.values() for x in part]
-
-
-# Crawl every BMC each interval, one session kept per BMC, and serve the latest metrics on /metrics. The BMCs are
-# NetBox's, read again every inventory_interval with the exporter's read-only account (NETBOX_TOKEN)
-def exporter(args) -> list:
-    servers = load_servers()
-    if not servers:
-        log.warning("exporter: no BMC in NetBox site %s, nothing to read", SITE.name)
-    for server in servers:
-        tunnel(server)
-    sessions = {}
-    refused = {}  # host: the entry whose fresh login was refused; a changed entry is tried again
-    stopping = threading.Event()
-    # each host's logs: read on its thread, over its session, after a crawl, every log_interval; LOKI: where they go
-    loki = os.environ.get("LOKI")
-    logs = {}
-    if not loki:
-        log.warning("exporter: LOKI isn't set, so the BMCs' logs aren't read")
-
-    # One host's samples; a 401 on a kept session logs in again, on a fresh login the host isn't asked again
-    def read(server) -> list[str]:
+    # One host: (its samples, its crawl for the snapshot or None when it wasn't read, seconds, why the crawl stopped)
+    def read(self, server) -> tuple[list[str], dict | None, float, str | None]:
         host = server["host"]
-        mine = logs.setdefault(host, {"due": 0.0, "refused": 0, "samples": [],
-                                      "logs": load_log_state(args.log_state, host) if args.log_state else {}})
-        if refused.get(host) == server:
-            return [sample("redfish_up", 0, host=host), sample("redfish_login_refused", 1, host=host)]
+        mine = self.logs.setdefault(host, {"refused": 0, "samples": [], "logs": load_log_state(
+            self.log_state, host) if self.log_state else {}})
+        refused = [sample("redfish_up", 0, host=host), sample("redfish_login_refused", 1, host=host)]
+        if self.refused.get(host) == server:
+            return refused, None, 0.0, None
         try:
-            for fresh in (host not in sessions, True):
+            for fresh in (host not in self.sessions, True):
                 if fresh:
                     bmc = tunnel(server)
-                    sessions[host] = (bmc, login(bmc))
-                found, seconds, stopped = crawl(server, sessions[host][0], args.interval * 3, keep=True)
-                if stopped != REFUSED or stopping.is_set():
+                    self.sessions[host] = (bmc, login(bmc))
+                found, seconds, stopped = crawl(server, self.sessions[host][0])
+                if stopped != REFUSED:
                     break
-                sessions.pop(host)
+                self.sessions.pop(host)
                 if fresh:
-                    refused[host] = server
+                    self.refused[host] = server
                     log.error("%s: login refused, not asked again until its NetBox entry changes: check its "
                               "credentials", host)
-                    break
+                    return refused, None, seconds, stopped
                 log.info("%s: the BMC ended its session, logging in again", host)
-            # after any crawl over a session, one stopped at its deadline too: a BMC that doesn't answer ends the pass
-            # its logs too, when due, unless it didn't answer at all (its service root): a crawl stopped at its
-            # deadline still leaves its logs to read
-            answered = "error" not in found.get(ROOT, {"error": None})
-            if loki and answered and host in sessions and time.monotonic() >= mine["due"]:
-                mine["due"] = time.monotonic() + args.log_interval
-                mine["samples"] = read_logs(server, sessions[host][0], found, mine, loki)
-                if args.log_state:
+            # its logs, unless it didn't answer at all (its service root): a crawl stopped at its deadline leaves them
+            if self.loki and "error" not in found.get(ROOT, {"error": None}) and host in self.sessions:
+                mine["samples"] = read_logs(server, self.sessions[host][0], found, mine, self.loki)
+                if self.log_state:
                     try:
-                        save_log_state(args.log_state, host, mine["logs"])
+                        save_log_state(self.log_state, host, mine["logs"])
                     except OSError as e:  # the next start reads it again from what Loki has
                         log.warning("%s: logs: can't keep where the reads are: %s", host, e)
             timeout = first_of(found, "SessionService").get("SessionTimeout")
-            if host in sessions and (not sessions[host][1] or isinstance(timeout, int) and timeout < args.interval):
-                bmc, location = sessions.pop(host)
-                if location:
-                    logout(bmc, location)
-            return exposition(server, found, seconds) + mine["samples"]
+            if host in self.sessions and (not self.sessions[host][1] or isinstance(timeout, int)
+                                          and timeout < self.interval):
+                self.forget(host, logs=False)  # it would end before the next read
+            return exposition(server, found, seconds) + mine["samples"], found, seconds, stopped
         except Exception:
             log.exception("%s: left out of this read", host)
-            return [sample("redfish_up", 0, host=host)]
+            return [sample("redfish_up", 0, host=host)], None, 0.0, None
 
-    # A host NetBox no longer has, or whose entry changed: its thread ended, its session goes
-    def done(host) -> None:
-        bmc, location = sessions.pop(host, (None, None))
+    # A host NetBox no longer has, or whose session won't last: its session logged out; logs, its log reads forgotten
+    def forget(self, host, logs=True) -> None:
+        bmc, location = self.sessions.pop(host, (None, None))
         if location:
             logout(bmc, location)
+        if logs:
+            self.logs.pop(host, None)
+            self.refused.pop(host, None)
 
-    # Each BMC on its own thread, so a slow one never holds up the others
-    readers, read_at = Readers(read, args.interval, done), [time.time()]
-    readers.apply(servers)
 
-    # NetBox again every inventory_interval; down, or refusing the token: the hosts read so far go on as they are
-    def inventory() -> None:
-        while not stopping.wait(args.inventory_interval):
-            try:
-                added, removed, changed = readers.apply(load_servers())
-            except (SystemExit, Exception) as e:  # load_servers stops a command with SystemExit
-                log.warning("exporter: NetBox not read again (%s): the %d BMCs read so far go on", e,
-                            len(readers.threads))
-                continue
-            read_at[0] = time.time()
-            for what, hosts in (("added", added), ("removed", removed), ("changed", changed)):
-                if hosts:
-                    log.info("exporter: NetBox %s %s", what, ", ".join(hosts))
-    threading.Thread(target=inventory, daemon=True).start()
+# The latest samples of each host, as its last read made them, served on /metrics for the site's Prometheus agent, and
+# when NetBox was last read. A host NetBox no longer has isn't served (keep), nor one not read for stale seconds: the
+# collect stopped (Temporal or the worker down), and its old readings would look current
+class Served:
+    def __init__(self, stale) -> None:
+        self.stale, self.parts, self.lock, self.inventory_at = stale, {}, threading.Lock(), None
 
-    class Metrics(BaseHTTPRequestHandler):
-        # Serve the latest samples of every host on /metrics, 404 elsewhere; and when NetBox was last read
-        def do_GET(self) -> None:
-            body = "".join(x + "\n" for x in [*readers.samples(),
-                                              sample("redfish_inventory_read_timestamp_seconds", read_at[0])]).encode()
-            self.send_response(200 if self.path == "/metrics" else 404)
-            self.send_header("Content-Type", "text/plain; version=0.0.4")
-            self.end_headers()
-            self.wfile.write(body if self.path == "/metrics" else b"")
+    def put(self, host, samples) -> None:
+        with self.lock:
+            self.parts[host] = (time.monotonic(), samples)
 
-        # No access log: a scrape every interval isn't news
-        def log_message(self, *args) -> None:
-            pass
+    def keep(self, hosts) -> list[str]:
+        with self.lock:
+            gone = [h for h in self.parts if h not in hosts]
+            for host in gone:
+                del self.parts[host]
+        return gone
 
-    address, port = args.listen.rsplit(":", 1)
-    log.info("exporter: %d BMCs every %ss, NetBox read again every %ss, metrics on http://%s/metrics", len(servers),
-             args.interval, args.inventory_interval, args.listen)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    try:
-        ThreadingHTTPServer((address, int(port)), Metrics).serve_forever()
-    finally:
-        stopping.set()
-        log.info("stopping: logging out of %d BMCs; a read still running ends on a 401, not a credentials problem",
-                 len(sessions))
-        for bmc, location in list(sessions.values()):
-            if location:
-                logout(bmc, location)
-    return []
+    def samples(self) -> list[str]:
+        now = time.monotonic()
+        with self.lock:
+            fresh = [x for at, part in self.parts.values() if now - at < self.stale for x in part]
+        return fresh + ([sample("redfish_inventory_read_timestamp_seconds", self.inventory_at)]
+                        if self.inventory_at else [])
+
+    # The samples as gauges, a metric family per name, for prometheus_client's registry
+    def collect(self) -> list[Metric]:
+        families = {}
+        for s in self.samples():
+            families.setdefault(s.name, Metric(s.name, "", "gauge")).samples.append(s)
+        return list(families.values())
+
+    # prometheus_client's exposition on listen, address:port, on a thread of its own: only these samples
+    def serve(self, listen) -> None:
+        registry = CollectorRegistry()
+        registry.register(self)
+        address, port = listen.rsplit(":", 1)
+        start_http_server(int(port), address, registry)
 
 
 # View health: counts per host, then what is not OK, jobs to check and failed requests
@@ -1041,13 +941,8 @@ def firmware(found) -> dict[str, tuple[str | None, str]]:
                 parts.setdefault(f"{prefix} {text(flat.get(choose(flat, model)))}", set()).add(text(v))
     return {"System BIOS": (first_of(found, "ComputerSystem").get("BiosVersion"), ""),
             "Manager (BMC)": (first_of(found, "Manager").get("FirmwareVersion"), ""),
-            **images(found),
+            **dict(component(group) for group in inventory_groups(found).values()),
             **{part: (" ".join(sorted(versions)), "") for part, versions in parts.items()}}
-
-
-# {name: (running version, note)} per firmware component
-def images(found) -> dict[str, tuple[str | None, str]]:
-    return dict(component(group) for group in inventory_groups(found).values())
 
 
 # {name: [(linked as active, entry)]} per firmware component, grouped by SoftwareId, else Name
@@ -1113,14 +1008,11 @@ def matrix(title, rows) -> Table:
     hosts = (f"{host}\n{project}" for (host, _, project), _, _ in rows)
     headers = ("Component", *(["Baseline"] if baseline else []), *hosts)
     caption = f"{len(rows)} hosts · {same} of {len(components)} components the same on every host"
-    t = Table(*(Column(h, overflow="fold", min_width=len(h.split("\n")[0])) for h in headers), title=title,
-              title_justify="left", title_style="bold", expand=True, caption_justify="left",
-              caption=caption + (f" · {on} of {len(rows)} hosts on baseline" if baseline else ""))
-    for c, cs in cells.items():
-        common = Counter(text(v) for v, _, _ in cs).most_common(1)[0][0]
-        t.add_row(Text(c), *([Text(text(baseline.get(c)))] if baseline else []),
-                  *(version_cell(text(v), note, want, common) for v, note, want in cs))
-    return t
+    common = {c: Counter(text(v) for v, _, _ in cs).most_common(1)[0][0] for c, cs in cells.items()}
+    return block(title, headers, [(Text(c), *([Text(text(baseline.get(c)))] if baseline else []),
+                                   *(version_cell(text(v), note, want, common[c]) for v, note, want in cs))
+                                  for c, cs in cells.items()], caption_justify="left",
+                 caption=caption + (f" · {on} of {len(rows)} hosts on baseline" if baseline else ""))
 
 
 # One host's version: green on baseline, red off it, yellow when it differs from the most common
@@ -1143,17 +1035,9 @@ def compliance(host, model, fw, baseline) -> tuple[str, ...]:
     return (*host, model, f"{len(baseline) - len(needs)}/{len(baseline)}", "\n".join(needs) or "-")
 
 
-# {model: {component: approved version}} from baseline.yaml, values as text (2.20 stays 2.20)
-def load_baseline(path=BASELINE) -> dict[str, dict[str, str]]:
-    try:
-        return yaml.load(Path(path).read_text(), Loader=yaml.BaseLoader) or {}
-    except FileNotFoundError:
-        return {}
-
-
 # View firmware: baseline compliance per host, then one matrix per hardware model
 def view_firmware(args) -> list:
-    baselines, groups = load_baseline(), {}
+    baselines, groups = load_catalog(BASELINE), {}
     for model, row in per_host(lambda s: firmware_row(s, baselines), reachable()):
         groups.setdefault(model, []).append(row)
     checked = [compliance(host, model, fw, bl)
@@ -1360,44 +1244,34 @@ def view_detail(args) -> list:
     try:
         snap = json.loads(snapshot_path(args.host).read_text())
     except FileNotFoundError:
-        sys.exit(f"no snapshot for {args.host}: run 'poller.py collect' first")
+        sys.exit(f"no snapshot for {args.host}: the site's collect writes it: make site-up starts it")
     return [report(snap, snap["resources"])]
 
 
 # Parse the command, run it, print what it returns and write the files asked for
+# The views, each a command here and, but detail, a report the collect writes to <site>/reports (activities.py)
+VIEWS = {"health": (view_health, "what is broken right now: health, jobs to check, failed requests"),
+         "firmware": (view_firmware, "firmware per hardware model, against the baseline"),
+         "inventory": (view_inventory, "one row per host: what we have"),
+         "telemetry": (view_telemetry, "every sensor of every host, with its limits"),
+         "capabilities": (view_capabilities, "what each hardware model can do"),
+         "diff": (view_diff, "what changed since the previous collect"),
+         "oem": (view_oem, "each model's vendor extensions, update-related first")}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     output = output_options()
     commands = p.add_subparsers(dest="command", required=True, metavar="command")
-    command = lambda name, run, help: commands.add_parser(name, parents=[output], help=help).set_defaults(run=run)
-    command("collect", collect, "crawl every BMC of the site, snapshot each host")
-    command("health", view_health, "what is broken right now: health, jobs to check, failed requests")
-    command("firmware", view_firmware, "firmware per hardware model, against the baseline")
-    command("inventory", view_inventory, "one row per host: what we have")
-    command("telemetry", view_telemetry, "every sensor of every host, with its limits")
-    command("capabilities", view_capabilities, "what each hardware model can do")
-    command("diff", view_diff, "what changed since the previous collect")
-    o = commands.add_parser("oem", parents=[output], help="each model's vendor extensions, update-related first")
-    o.add_argument("--model", help="only the models whose manufacturer and model contain this, any case")
-    o.set_defaults(run=view_oem)
-    e = commands.add_parser("exporter", help="read every BMC each interval, serve the metrics to Prometheus")
-    e.add_argument("--listen", default="127.0.0.1:9101", help="address:port to serve /metrics on [127.0.0.1:9101]")
-    e.add_argument("--interval", type=float, default=10, help="seconds between two reads of every BMC [10]")
-    e.add_argument("--log-interval", type=float, default=300,
-                   help="seconds between two reads of a BMC's logs, sent to LOKI [300]")
-    e.add_argument("--log-state", help="folder keeping where each BMC's log reads are, so a restart goes on from "
-                                       "there; without it, from what Loki has")
-    e.add_argument("--inventory-interval", type=float, default=300,
-                   help="seconds between two reads of NetBox's BMCs: added ones are read, removed ones no more [300]")
-    e.set_defaults(run=exporter)
+    for name, (run, what) in VIEWS.items():
+        commands.add_parser(name, parents=[output], help=what).set_defaults(run=run)
+    commands.choices["oem"].add_argument("--model", help="only the models whose manufacturer and model contain this, "
+                                                         "any case")
     d = commands.add_parser("detail", parents=[output], help="everything about one host")
     d.add_argument("host")
     d.set_defaults(run=view_detail)
     args = p.parse_args()
-    logging.Formatter.converter = time.gmtime
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s UTC %(levelname)s %(message)s")
-    logging.getLogger("urllib3").setLevel(logging.ERROR)
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    setup_logging()
     show(args.run(args), args)
 
 

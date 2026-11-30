@@ -18,13 +18,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import temporalio.workflow
+from prometheus_client import CollectorRegistry, generate_latest
+
 ROOT = Path(__file__).resolve().parent.parent  # the repository, where the tools under test are
 sys.path.insert(0, str(ROOT))
 
-import pipeline
+import activities
 import poller
 import rollout
-import workflow
+import workflows
 from rollout import waves
 
 
@@ -332,14 +335,14 @@ def test_attestation():
         assert version_detail({**running(lab(), TARGET), **offered}).endswith(
             f"· SPDM offered ({ci}/BMC_0), not verified"), offered
     # The exporter: one sample per ComponentIntegrity, with the BMC's own verdict on the part's identity; none without
-    assert not [s for s in poller.exposition({"host": "h"}, lab(), 1.0) if s.startswith("redfish_component_integrity")]
+    assert not [s for s in poller.exposition({"host": "h"}, lab(), 1.0) if s.name == "redfish_component_integrity"]
     offered = integrity("GPU_0", target="/redfish/v1/Chassis/HGX_GPU_0", protects=[MGR])
     offered.update(ComponentIntegrityTypeVersion="1.1.0", SPDM={"IdentityAuthentication": {"VerificationStatus": "Success"}})
     out = [s for s in poller.exposition({"host": "h"}, {**lab(), f"{ci}/GPU_0": offered}, 1.0)
-           if s.startswith("redfish_component_integrity")]
-    assert out == [f'redfish_component_integrity{{host="h",resource="{ci}/GPU_0",id="GPU_0",type="SPDM",'
-                   f'type_version="1.1.0",target="/redfish/v1/Chassis/HGX_GPU_0",protects="{MGR}",enabled="true",'
-                   f'identity="Success"}} 1'], out
+           if s.name == "redfish_component_integrity"]
+    assert out == [poller.sample("redfish_component_integrity", 1, host="h", resource=f"{ci}/GPU_0", id="GPU_0",
+                                 type="SPDM", type_version="1.1.0", target="/redfish/v1/Chassis/HGX_GPU_0",
+                                 protects=MGR, enabled="true", identity="Success")], out
     snap = {"host": "h", "resources": lab()}
     assert poller.capabilities(("-", "-"), [snap])[-1] == "-"
     snap["resources"].update({f"{ci}/GPU_{i}": integrity(f"GPU_{i}") for i in range(2)},
@@ -480,9 +483,8 @@ def test_apply_time():
     # lambda found: the apply time the exporter publishes for the BMC's firmware
     def published(found) -> str:
         with patch.object(poller, "schema_file", lambda name: {}):
-            line = next(line for line in poller.exposition({"host": "h"}, found, 1.0)
-                        if line.startswith("redfish_firmware_info{") and f'component="{BMC}"' in line)
-        return line.split('apply_time="')[1].split('"')[0]
+            return next(s.labels["apply_time"] for s in poller.exposition({"host": "h"}, found, 1.0)
+                        if s.name == "redfish_firmware_info" and s.labels["component"] == BMC)
 
     found = lab()
     sent, last, passed = update(found)
@@ -542,12 +544,12 @@ def test_run_writable():
 
     def reached():
         raise AssertionError("the stage reached the state database: the untagged host would be locked and updated")
-    with (patch.object(pipeline, "context", lambda p: {"plan": plan}), patch.object(rollout, "load_servers",
+    with (patch.object(activities, "context", lambda p: {"plan": plan}), patch.object(rollout, "load_servers",
                                                                                      lambda: [server]),
           patch.object(rollout, "connect", reached)):
         try:
-            pipeline.begin_stage("pipeline-t", "canary", {"faults": [], "actor": "t"})
-        except pipeline.ApplicationError as e:
+            activities.begin_stage("pipeline-t", "canary", {"faults": [], "actor": "t"})
+        except activities.ApplicationError as e:
             assert "not tagged writable in NetBox: 127.0.0.1:2441" in str(e) and e.non_retryable, e
         else:
             raise AssertionError("the stage started with a host NetBox doesn't tag writable")
@@ -613,7 +615,7 @@ def test_host_locks():
         db.execute("DELETE FROM host_locks WHERE pipeline = ANY(%s)", ([a, b],))
 
 
-# The pipeline's workflow (workflow.Rollout) in Temporal's time-skipping test server, every activity replaced: the plan
+# The pipeline's workflow (workflows.Rollout) in Temporal's time-skipping test server, every activity replaced: the plan
 # gives waves and the policy over the defaults, a host's update ends as ends(host, attempt) says (an exception: its
 # worker was lost), a soak's check fails the hosts in soured. act(handle, wait) drives it; wait() returns once a stage
 # waits for an approval or the pipeline ended. (what it recorded, the hosts it updated in order, the waves soak-checked)
@@ -633,7 +635,7 @@ def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soure
     @activity.defn(name="begin_stage")
     def begin_stage(p, stage, start):
         if refuse:
-            raise pipeline.ApplicationError(refuse, non_retryable=True)
+            raise activities.ApplicationError(refuse, non_retryable=True)
         recorded.append(("-", "run", "start", stage))
 
     @activity.defn(name="update_host")
@@ -667,16 +669,16 @@ def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soure
             return f"no Temporal test server: {e}"
         async with env:
             with ThreadPoolExecutor(8) as pool:
-                async with Worker(env.client, task_queue=pipeline.QUEUE, workflows=[workflow.Rollout],
+                async with Worker(env.client, task_queue=activities.QUEUE, workflows=[workflows.Rollout],
                                   activities=[plan_stage, begin_stage, update_host, soak_check, record, end_stage,
                                               report], activity_executor=pool):
-                    handle = await env.client.start_workflow(workflow.Rollout.run, {
+                    handle = await env.client.start_workflow(workflows.Rollout.run, {
                         "plan": {}, "faults": [], "reset_timeout": 900, "actor": "t", "scenario": "none"},
-                        id=f"pipeline-test-{os.getpid()}-{time.monotonic_ns()}", task_queue=pipeline.QUEUE)
+                        id=f"pipeline-test-{os.getpid()}-{time.monotonic_ns()}", task_queue=activities.QUEUE)
 
                     async def wait():
                         while ((await handle.describe()).status == WorkflowExecutionStatus.RUNNING
-                               and not (await handle.query(workflow.Rollout.state))["waiting"]):
+                               and not (await handle.query(workflows.Rollout.state))["waiting"]):
                             await env.sleep(30)
                     # a minute at most: a workflow that never ends fails the test
                     await asyncio.wait_for(act(handle, wait), 60)
@@ -697,16 +699,16 @@ def test_run_gates():
 
     async def act(handle, wait):
         try:
-            await handle.execute_update(workflow.Rollout.approve, "early")
+            await handle.execute_update(workflows.Rollout.approve, "early")
             raise AssertionError("an approval was taken while nothing waited for one")
         except WorkflowUpdateFailedError:
             pass
         await wait()
         seen["canary"] = list(ran)
-        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await handle.execute_update(workflows.Rollout.approve, "cvag")
         await wait()
         seen["waves"] = list(ran)
-        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await handle.execute_update(workflows.Rollout.approve, "cvag")
     ran = []
     out = run_workflow(waves, {"strict_waves": 1, "failure_rate": 0.1, "max_parallel": 1}, act,
                        ends=lambda host, attempt: ran.append(host) or ("failed" if host == "w2-0" else "updated"))
@@ -728,8 +730,201 @@ async def approve_all(handle, wait):
     from temporalio.client import WorkflowExecutionStatus
     await wait()
     while (await handle.describe()).status == WorkflowExecutionStatus.RUNNING:
-        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await handle.execute_update(workflows.Rollout.approve, "cvag")
         await wait()
+
+
+# The pipeline a drift starts, in test_collect: its start back. Temporal takes no workflow defined in a function
+@temporalio.workflow.defn(name="Rollout")
+class StartedRollout:
+    @temporalio.workflow.run
+    async def run(self, start: dict) -> dict:
+        return start
+
+
+# The site's collect (workflows.Collect), its activities replaced: each host read by an activity of its own, a host that
+# can't be read left out and named, not the run; the views written once every host's read ended, from the snapshots.
+# Only each host's summary comes back through Temporal, never its crawl. Then, when firmware drifted, a pipeline on the
+# site's task queue, with the drift's start; none when nothing did
+def test_collect():
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import UnsandboxedWorkflowRunner, Worker
+    done = []
+
+    @activity.defn(name="inventory")
+    def inventory():
+        return [{"host": h} for h in ("h1", "h2", "h3")]
+
+    @activity.defn(name="collect_host")
+    def collect_host(server):
+        if server["host"] == "h2":
+            raise RuntimeError("no answer")
+        done.append(server["host"])
+        return {"host": server["host"], "resources": 100, "seconds": 1.0, "stopped": None}
+
+    @activity.defn(name="write_views")
+    def write_views():
+        done.append("views")
+        return ["health"]
+
+    drifted = {}
+
+    @activity.defn(name="drift_pipeline")
+    async def drift_pipeline():
+        return drifted or None
+
+    async def main():
+        try:
+            env = await WorkflowEnvironment.start_time_skipping()
+        except Exception as e:  # its download failed: offline
+            return f"no Temporal test server: {e}"
+        async with env:
+            with ThreadPoolExecutor(4) as pool:
+                async with (Worker(env.client, task_queue="read", workflows=[workflows.Collect],
+                                   activities=[inventory, collect_host, write_views, drift_pipeline],
+                                   activity_executor=pool),
+                            Worker(env.client, task_queue="site", workflows=[StartedRollout],
+                                   workflow_runner=UnsandboxedWorkflowRunner())):
+                    collect = lambda n: asyncio.wait_for(env.client.execute_workflow(
+                        workflows.Collect.run, id=f"collect-test-{os.getpid()}-{n}", task_queue="read"), 120)
+                    first = await collect(1)
+                    drifted.update(queue="site", start={"plan": {"component": BMC, "hosts": ["h1"]}})
+                    second = await collect(2)
+                    started = await env.client.get_workflow_handle(second["pipeline"] or "none").result()
+                    return first, second, started
+    out = asyncio.run(main())
+    if isinstance(out, str):
+        return out
+    result, second, started = out
+    assert result["failed"] == ["h2"] and [r["host"] for r in result["read"]] == ["h1", "h3"], result
+    assert done.index("views") == 2 and sorted(done[:2]) == ["h1", "h3"], done  # the views once every host ended
+    # nothing drifted: no pipeline; a drift: a pipeline on the site's task queue, with the drift's start
+    assert result["pipeline"] is None and second["pipeline"].startswith("pipeline-"), (result, second)
+    assert started == drifted["start"], started
+
+
+# Drift: from the collect's snapshots, the hosts not on their baseline, per component. A host on it, one whose read
+# failed, and a component Redfish can't update are none of a pipeline's
+def test_drift():
+    snaps = [{"host": "h1", "resources": lab()}, {"host": "h2", "resources": running(lab(), TARGET)},
+             {"host": "h3", "resources": {rollout.ROOT: {"error": "timeout"}}}]
+    assert rollout.drift(snaps, {MODEL: {BMC: TARGET, "In-band NIC": "9.9"}}) == {BMC: ["h1"]}
+    assert rollout.drift(snaps[1:], {MODEL: {BMC: TARGET}}) == {}
+
+
+# The collect's drift step: on prod (DRIFT_PIPELINES unset) none; on the lab, a pipeline for the drifted component and
+# its hosts, with the lab's plan options over make plan's, a start as make update's; none while one of the site's
+# pipelines runs or started in the last day, which Temporal is asked
+def test_drift_pipeline():
+    listed, recent = [], []
+
+    class Client:
+        def list_workflows(self, query):
+            listed.append(query)
+
+            async def found():
+                for w in recent:
+                    yield w
+            return found()
+    with (patch.object(activities, "load", lambda: [{"host": "h1", "resources": lab()}]),
+          patch.object(rollout, "load_catalog", lambda path: {MODEL: {BMC: TARGET}}),
+          patch.object(activities.activity, "client", Client)):
+        with patch.object(activities, "DRIFT_PIPELINES", None):
+            assert asyncio.run(activities.drift_pipeline()) is None and not listed  # prod: none, Temporal not asked
+        with patch.object(activities, "DRIFT_PIPELINES", '{"allow_downgrade": true}'):
+            got = asyncio.run(activities.drift_pipeline())
+            recent.append(SimpleNamespace(id="pipeline-1", start_time="an hour ago"))
+            assert asyncio.run(activities.drift_pipeline()) is None  # one started in the last day
+    assert got["queue"] == activities.QUEUE and set(got["start"]) == {"plan", "faults", "reset_timeout", "actor",
+                                                                    "scenario"}, got
+    plan = got["start"]["plan"]
+    assert set(plan) == set(activities.PLAN) and (plan["component"], plan["hosts"], plan["allow_downgrade"]) == (
+        BMC, ["h1"], True), plan
+    assert "ExecutionStatus = 'Running' OR StartTime > " in listed[0], listed
+
+
+# The firmware's ingest (workflows.Ingest), its scripts replaced: nothing is promoted before a person approves, and an
+# approval with nothing waiting is refused; one given at its start promotes at once; a check that passed nothing ends it
+def test_ingest():
+    from temporalio import activity
+    from temporalio.client import WorkflowExecutionStatus, WorkflowUpdateFailedError
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    ran, passed = [], {"lines": ["gb200nvl-1458.static.mtd.all.tar a1 3.1.0-1458",
+                                 "gb200nvl-1465.static.mtd.all.tar b2 3.1.0-1465"]}
+
+    @activity.defn(name="download_packages")
+    def download():
+        ran.append("download")
+
+    @activity.defn(name="verify_packages")
+    def verify():
+        ran.append("verify")
+        return passed["lines"]
+
+    @activity.defn(name="promote_packages")
+    def promote():
+        ran.append("promote")
+        return "Lab firmware: boots build 1458, baseline approves build 1465"
+
+    async def main():
+        try:
+            env = await WorkflowEnvironment.start_time_skipping()
+        except Exception as e:  # its download failed: offline
+            return f"no Temporal test server: {e}"
+        async with env:
+            with ThreadPoolExecutor(4) as pool:
+                async with Worker(env.client, task_queue="ingest", workflows=[workflows.Ingest],
+                                  activities=[download, verify, promote], activity_executor=pool):
+                    start = lambda s, n: env.client.start_workflow(workflows.Ingest.run, s, task_queue="ingest",
+                                                                   id=f"ingest-test-{os.getpid()}-{n}")
+                    handle, seen = await start({}, 1), {}
+                    try:
+                        await handle.execute_update(workflows.Ingest.approve, "early")
+                        raise AssertionError("an approval was taken while nothing waited for one")
+                    except WorkflowUpdateFailedError:
+                        pass
+                    while ((await handle.describe()).status == WorkflowExecutionStatus.RUNNING
+                           and not (await handle.query(workflows.Ingest.state))["waiting"]):
+                        await env.sleep(30)
+                    seen["waiting"] = list(ran)
+                    await handle.execute_update(workflows.Ingest.approve, "cvag")
+                    seen["approved"] = await asyncio.wait_for(handle.result(), 60)
+                    seen["at start"] = await asyncio.wait_for((await start({"approved_by": "make"}, 2)).result(), 60)
+                    passed["lines"] = []
+                    seen["none passed"] = await asyncio.wait_for((await start({}, 3)).result(), 60)
+                    return seen
+    seen = asyncio.run(main())
+    if isinstance(seen, str):
+        return seen
+    assert seen["waiting"] == ["download", "verify"], seen  # no promotion before the approval
+    assert seen["approved"]["approved_by"] == "cvag" and seen["approved"]["verified"] == [
+        "gb200nvl-1458.static.mtd.all.tar a1 3.1.0-1458", "gb200nvl-1465.static.mtd.all.tar b2 3.1.0-1465"], seen
+    assert seen["at start"]["approved_by"] == "make" and seen["at start"]["promoted"].startswith("Lab firmware"), seen
+    assert seen["none passed"] == {"verified": [], "promoted": None} and ran.count("promote") == 2, (seen, ran)
+
+
+# make unlock: each host's lock given back, whichever pipeline held it, and an event of who did, under the lock's
+# pipeline and stage, in the same transaction; a host with no lock says so. Needs the state database
+def test_unlock():
+    try:
+        db = rollout.state_db()
+    except SystemExit as e:
+        return str(e)
+    p, h1, h2 = (f"test-{os.getpid()}-{n}" for n in ("unlock", "h1", "h2"))
+    sent = []
+    with db.transaction():  # rolled back: a test's locks and events never reach the history
+        assert rollout.lock(db, p, "canary", [h1]) == []
+        with (patch.object(rollout, "connect", lambda: contextlib.nullcontext(db)),
+              patch.object(rollout, "push_event", lambda e, state: sent.append(e))):
+            rows = activities.unlock_hosts([h1, h2], "cvag@lab")
+        assert rows == [(h1, p), (h2, "no lock")], rows
+        assert db.execute("SELECT count(*) FROM host_locks WHERE host = ANY(%s)", ([h1, h2],)).fetchone() == (0,)
+        assert db.execute("SELECT stage, step, state, event->>'actor' FROM events WHERE pipeline = %s AND host = %s",
+                          (p, h1)).fetchall() == [("canary", "unlock", "released", "cvag@lab")]
+        assert [e["host"] for e in sent] == [h1], sent
+        raise rollout.psycopg.Rollback
 
 
 # A host whose worker was lost mid-update (killed, restarted): its activity is never run again, as the push or reset
@@ -774,8 +969,8 @@ def test_state_retry():
         tries = iter([lambda: lost, lambda: kept])  # the second, the test's connection, which flush can't close
         state = {"pending": [event(4)], "retry": now[0] + 1}
         with (patch.object(rollout, "connect", lambda: next(tries)()),
-              patch.object(pipeline, "time", SimpleNamespace(sleep=lambda s: None))):
-            pipeline.flush(state)
+              patch.object(activities, "time", SimpleNamespace(sleep=lambda s: None))):
+            activities.flush(state)
         assert state["pending"] == [] and db.execute("SELECT count(*) FROM events WHERE pipeline = %s AND "
                                                      "event->>'n' = '4'", (p,)).fetchone() == (1,)
         raise rollout.psycopg.Rollback  # a test's events never reach the history
@@ -867,10 +1062,10 @@ def test_pipeline_results():
         assert result() == "awaiting approval"
         # make report: the plan and events from here, Temporal asked
         asked = []
-        with (patch.object(rollout, "state_db", lambda: contextlib.nullcontext(db)),
-              patch.object(pipeline, "alive", lambda name: asked.append(name) or False)):
+        with patch.object(rollout, "state_db", lambda: contextlib.nullcontext(db)):
             saved = Path(tempfile.mkdtemp()) / "report.json"
-            rollout.report(SimpleNamespace(pipeline=p, save=str(saved), details=False, host=None))
+            rollout.report(SimpleNamespace(pipeline=p, save=str(saved), details=False, host=None),
+                           lambda name: asked.append(name) or False)
         assert asked == [p] and json.loads(saved.read_text())["result"] == "incomplete"
         event("run", "cancelled", wave="wave 1")
         assert result() == "cancelled"
@@ -908,12 +1103,12 @@ def test_cancel():
     # nothing, and wave 2 never starts
     async def act(handle, wait):
         await wait()
-        await handle.execute_update(workflow.Rollout.approve, "cvag")
+        await handle.execute_update(workflows.Rollout.approve, "cvag")
         await wait()
-        await handle.execute_update(workflow.Rollout.approve, "cvag")
-        while "wave 1's soak" not in (await handle.query(workflow.Rollout.state))["status"]:
+        await handle.execute_update(workflows.Rollout.approve, "cvag")
+        while "wave 1's soak" not in (await handle.query(workflows.Rollout.state))["status"]:
             await asyncio.sleep(0.05)
-        await handle.signal(workflow.Rollout.stop, "cvag")
+        await handle.signal(workflows.Rollout.stop, "cvag")
     out = run_workflow({"canary": ["c1"], "wave 1": ["a1"], "wave 2": ["b1"]}, {"soak": 600}, act)
     if isinstance(out, str):
         return out
@@ -1010,13 +1205,6 @@ def test_netbox_inventory():
                 assert str(e).startswith("NetBox at http://nb/:") and "make control-up" in str(e), e
             else:
                 raise AssertionError(f"{get.__name__}: no answer from NetBox, yet no stop")
-    with patch("poller.load_servers", lambda: []):
-        try:
-            poller.collect(None)
-        except SystemExit as e:
-            assert "no BMC in NetBox site" in str(e), e
-        else:
-            raise AssertionError("a site with no host collected")
     with patch("rollout.load_servers", lambda: []):
         try:
             rollout.prepare(SimpleNamespace(hosts=None))
@@ -1123,39 +1311,83 @@ def test_blocked_plan_to_grafana():
     assert doc["result"] == "blocked" and doc["left_out"][0]["state"] == "blocked", doc["result"]
 
 
-# The exporter's BMCs follow NetBox, read again every --inventory-interval: a host added is read from then on, one
-# removed is no longer read or served and logs out, and one whose entry changed (here its account) is read again as
-# NetBox has it now, once its old thread ended, never two reads of one BMC at once
-def test_inventory_reread():
-    reading, ended, at_once = set(), [], []
+# The BMCs' metrics, as the collect worker serves them for Prometheus: each host's latest read; a host NetBox no
+# longer has isn't served, nor one not read for 3 collects (the collect stopped: its old readings would look current);
+# and when NetBox was last read
+def test_served():
+    now = [100.0]
+    with patch.object(poller, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})):
+        served = poller.Served(900)
+        served.put("a", [poller.sample("redfish_up", 1, host="a")])
+        served.put("b", [poller.sample("redfish_up", 1, host="b")])
+        assert served.keep({"a"}) == ["b"] and served.samples() == [poller.sample("redfish_up", 1, host="a")]
+        served.inventory_at = 1795000000.0
+        stamp = poller.sample("redfish_inventory_read_timestamp_seconds", 1795000000.0)
+        assert served.samples()[-1] == stamp, served.samples()
+        registry = CollectorRegistry()
+        registry.register(served)
+        scraped = generate_latest(registry).decode()
+        assert 'redfish_up{host="a"} 1.0' in scraped and "# TYPE redfish_up gauge" in scraped, scraped
+        now[0] += 900
+        assert served.samples() == [stamp], served.samples()
 
-    def read(server):  # 30 ms, longer than the interval: a host is read all the time
-        at_once.extend([server["host"]] if server["host"] in reading else [])
-        reading.add(server["host"])
-        time.sleep(0.03)
-        reading.discard(server["host"])
-        return [f'redfish_up{{host="{server["host"]}",account="{server.get("username_env")}"}} 1']
 
-    def until(check):  # the threads read every 20 ms: half a second is plenty
-        end = time.monotonic() + 0.5
-        while not check() and time.monotonic() < end:
-            time.sleep(0.01)
-        return check()
-    readers = poller.Readers(read, 0.02, ended.append)
-    a, b = {"host": "a", "username_env": "LAB_USERNAME"}, {"host": "b", "username_env": "LAB_USERNAME"}
-    assert readers.apply([a, b]) == (["a", "b"], [], [])
-    served = lambda: sorted(readers.samples())
-    assert until(lambda: len(served()) == 2), served()
-    c, a2 = {"host": "c", "username_env": "LAB_USERNAME"}, {**a, "username_env": "DELL_USERNAME"}
-    assert until(lambda: "a" in reading)  # its entry changes while it's being read
-    assert readers.apply([a2, c]) == (["c"], ["b"], ["a"])
-    assert until(lambda: served() == ['redfish_up{host="a",account="DELL_USERNAME"} 1',
-                                      'redfish_up{host="c",account="LAB_USERNAME"} 1']), served()
-    assert until(lambda: sorted(ended) == ["a", "b"]), ended  # b removed and a's old thread: their sessions go
-    assert readers.apply([a2, c]) == ([], [], [])  # the same inventory: nothing restarted
-    readers.apply([])
-    assert until(lambda: served() == [] and sorted(ended) == ["a", "a", "b", "c"]), (served(), ended)
-    assert at_once == [], at_once
+# The plan and the dry run, a standalone activity in the collect worker: rollout.py's plan, read-only, its view written
+# into <site>/reports/ as the terminal's text, JSON and HTML; a plan that can't be made (no host, no NetBox) fails, not
+# retried
+def test_plan_view():
+    site = Path(tempfile.mkdtemp())
+    options = {"component": BMC, "hosts": None, "baseline": "-", "images": "-", "allow_downgrade": True,
+               "accept_no_rollback": False, "canary_per_model": None, "waves": None, "max_per_rack": None,
+               "failure_rate": None, "width": 100}
+    asked = []
+    with (patch.object(activities, "SITE", site),
+          patch.object(rollout, "plan", lambda args: asked.append(args) or [rollout.Text("10 hosts read · 10 go")])):
+        result = activities.plan_view(options)
+        # from the CLI, only what it wants: the rest as make plan has it
+        assert activities.plan_view({"component": BMC})["summary"] == "10 hosts read · 10 go"
+    assert [Path(f).name for f in result["files"]] == ["plan.txt", "plan.json", "plan.html"], result
+    assert "10 hosts read" in (site / "reports" / "plan.txt").read_text()
+    assert (asked[1].component, asked[1].allow_downgrade, asked[1].hosts) == (BMC, False, None), vars(asked[1])
+
+    def no_host(args):
+        raise SystemExit("no host of NetBox site lab")
+    with patch.object(activities, "SITE", site), patch.object(rollout, "plan", no_host):
+        try:
+            activities.plan_view(options)
+        except activities.ApplicationError as e:
+            assert "no host" in str(e) and e.non_retryable, e
+        else:
+            raise AssertionError("a plan that couldn't be made didn't fail")
+
+
+# The collect's NetBox read: a host NetBox no longer lists isn't served and its BMC session is logged out; NetBox down,
+# the hosts it last listed are read on; down with no list yet, the read fails, to be tried again
+def test_collect_inventory():
+    forgotten = []
+    reader = SimpleNamespace(forget=forgotten.append)
+    served = poller.Served(900)
+    lists = iter([[{"host": "a"}, {"host": "b"}], [{"host": "a"}]])
+
+    def netbox():
+        try:
+            return next(lists)
+        except StopIteration:
+            raise SystemExit("NetBox at http://nb/: Connection refused. make control-up starts it") from None
+    with (patch.object(activities, "READER", reader), patch.object(activities, "SERVED", served),
+          patch.object(activities, "inventory_read", []), patch.object(poller, "load_servers", netbox)):
+        assert [s["host"] for s in activities.read_inventory()] == ["a", "b"]
+        served.put("a", ["a 1"]), served.put("b", ["b 1"])
+        assert [s["host"] for s in activities.read_inventory()] == ["a"]
+        assert forgotten == ["b"] and served.samples()[:1] == ["a 1"], (forgotten, served.samples())
+        assert [s["host"] for s in activities.read_inventory()] == ["a"]  # NetBox down: the last list
+    with (patch.object(activities, "inventory_read", []), patch.object(poller, "load_servers", netbox)):
+        try:
+            activities.read_inventory()
+        except activities.ApplicationError as e:
+            assert "NetBox" in str(e) and not e.non_retryable, e
+        else:
+            raise AssertionError("no NetBox and no list: the collect read nothing, yet didn't fail")
 
 
 # The exporter's samples are one series each: two sensors of one name (iLO 4's power supplies) stay two series.
@@ -1175,38 +1407,44 @@ def test_exposition():
              "/redfish/v1/Chassis/1/Sensors/absent": absent,
              "/redfish/v1/Chassis/1/Thermal": {"@odata.type": "#Thermal.v1_7_0.Thermal", "Fans": [fan]}}
     out = poller.exposition({"host": "h"}, found, 1.0)
-    series = [line.rsplit(" ", 1)[0] for line in out]
-    assert len(series) == len(set(series)) and sum(s.startswith("redfish_reading{") for s in series) == 3, series
-    thresholds = sorted(line for line in out if line.startswith("redfish_reading_threshold"))
-    assert len(thresholds) == 3 and all('threshold="UpperCritical"} 90' in t for t in thresholds[1:]), thresholds
-    assert 'sensor="Fan1",property="Reading",unit="RPM",threshold="LowerCaution"} 600' in thresholds[0], thresholds
+    series = [(s.name, tuple(s.labels.items())) for s in out]
+    assert len(series) == len(set(series)) and sum(s.name == "redfish_reading" for s in out) == 3, series
+    # the fan's first: its kind, Rotation speed, before Temperature
+    thresholds = sorted((s for s in out if s.name == "redfish_reading_threshold"),
+                        key=lambda s: (s.labels["kind"], s.labels["resource"]))
+    assert len(thresholds) == 3 and all(t.labels["threshold"] == "UpperCritical" and t.value == 90
+                                        for t in thresholds[1:]), thresholds
+    fan_limit = thresholds[0]
+    assert ([fan_limit.labels[k] for k in ("sensor", "property", "unit", "threshold")], fan_limit.value) == \
+        (["Fan1", "Reading", "RPM", "LowerCaution"], 600), thresholds
     # each reading's PhysicalContext as its context, the dashboards' component panels; '-' when it reports none
-    assert all('kind="Temperature",context="PowerSupply"' in t for t in thresholds[1:]), thresholds
-    assert 'context="-"' in thresholds[0], thresholds
-    assert sum(line.startswith("redfish_health{") and 'health="Warning"' in line for line in out) == 2
-    crossed = sorted(line.rsplit(" ", 1)[1] for line in out if line.startswith("redfish_reading_crossed"))
-    assert crossed == ["0", "0", "0"], crossed  # the sensors under their 90, the fan over its 600
+    assert all((t.labels["kind"], t.labels["context"]) == ("Temperature", "PowerSupply") for t in thresholds[1:])
+    assert fan_limit.labels["context"] == "-", thresholds
+    assert sum(s.name == "redfish_health" and s.labels["health"] == "Warning" for s in out) == 2
+    crossed = sorted(s.value for s in out if s.name == "redfish_reading_crossed")
+    assert crossed == [0, 0, 0], crossed  # the sensors under their 90, the fan over its 600
     fan["Reading"] = 500  # under its lower caution
-    assert any(line.startswith("redfish_reading_crossed{") and 'sensor="Fan1"' in line and line.endswith(" 1")
-               for line in poller.exposition({"host": "h"}, found, 1.0))
+    assert any(s.name == "redfish_reading_crossed" and s.labels["sensor"] == "Fan1" and s.value == 1
+               for s in poller.exposition({"host": "h"}, found, 1.0))
     # a reading carries the SerialNumber of the part its RelatedItem names (a GPU's PCIeDevice); '-' without one
     found["/redfish/v1/Chassis/1/PCIeDevices/GPU1"] = {"SerialNumber": "SN1"}
     found["/redfish/v1/Chassis/1/Sensors/1"]["RelatedItem"] = [{"@odata.id": "/redfish/v1/Chassis/1/PCIeDevices/GPU1"}]
-    serials = sorted(line.split('serial_number="')[1].split('"')[0]
-                     for line in poller.exposition({"host": "h"}, found, 1.0) if line.startswith("redfish_reading{"))
+    serials = sorted(s.labels["serial_number"] for s in poller.exposition({"host": "h"}, found, 1.0)
+                     if s.name == "redfish_reading")
     assert serials == ["-", "-", "SN1"], serials
     # and its PCIe Bus-Id, from the host's NetBox config context bus_ids, keyed by that serial number
     out = poller.exposition({"host": "h", "bus_ids": {"SN1": "00000000:98:00.0"}}, found, 1.0)
-    assert sum('serial_number="SN1",bus_id="00000000:98:00.0"' in line for line in out
-               if line.startswith("redfish_reading{")) == 1, out
+    assert sum((s.labels["serial_number"], s.labels["bus_id"]) == ("SN1", "00000000:98:00.0") for s in out
+               if s.name == "redfish_reading") == 1, out
     # a PCIeDevice's link (PCIeInterface): its generation and lanes, the maximum as a label, the GPU's serial and bus
     found["/redfish/v1/Chassis/1/PCIeDevices/GPU1"] = {
         "@odata.type": "#PCIeDevice.v1_19_0.PCIeDevice", "Name": "GPU1Slot1", "SerialNumber": "SN1",
         "PCIeInterface": {"PCIeType": "Gen4", "MaxPCIeType": "Gen5", "LanesInUse": 16, "MaxLanes": 16}}
     out = poller.exposition({"host": "h", "bus_ids": {"SN1": "00000000:98:00.0"}}, found, 1.0)
-    links = sorted(line for line in out if line.startswith("redfish_pcie_link_"))
-    assert len(links) == 2 and links[0].startswith("redfish_pcie_link_gen{") and links[0].endswith(" 4") \
-        and 'max="Gen5"' in links[0] and 'bus_id="00000000:98:00.0"' in links[0] and links[1].endswith(" 16"), links
+    links = sorted((s for s in out if s.name.startswith("redfish_pcie_link_")), key=lambda s: s.name)
+    assert [(s.name, s.value, s.labels["max"]) for s in links] == [("redfish_pcie_link_gen", 4, "Gen5"),
+                                                                    ("redfish_pcie_link_lanes", 16, "16")] \
+        and links[0].labels["bus_id"] == "00000000:98:00.0", links
 
 
 
@@ -1214,15 +1452,15 @@ def test_exposition():
 # one in the Manager's SoftwareImages is a bank, but not an empty slot (a Supermicro's Backup_BMC: "Not Present")
 def test_firmware_info_ab_bank():
     import poller
-    bmc = lambda found: next(line for line in poller.exposition({"host": "h"}, found, 1.0)
-                             if line.startswith("redfish_firmware_info") and f'component="{BMC}"' in line)
+    bmc = lambda found: next(s.labels["ab_bank"] for s in poller.exposition({"host": "h"}, found, 1.0)
+                             if s.name == "redfish_firmware_info" and s.labels["component"] == BMC)
     found = lab()
-    assert 'ab_bank="not reported: one image"' in bmc(found), bmc(found)
+    assert bmc(found) == "not reported: one image", bmc(found)
     found[f"{FW}b"] = {**found[FW], "@odata.id": f"{FW}b", "Version": "Not Present", "Active": False}
     found[MGR]["Links"]["SoftwareImages"].append({"@odata.id": f"{FW}b"})
-    assert 'ab_bank="not reported: only empty slots"' in bmc(found), bmc(found)
+    assert bmc(found) == "not reported: only empty slots", bmc(found)
     found[f"{FW}b"]["Version"] = RUNNING[:5]
-    assert f'ab_bank="yes: Inactive {RUNNING[:5]}"' in bmc(found), bmc(found)
+    assert bmc(found) == f"yes: Inactive {RUNNING[:5]}", bmc(found)
 
 
 # BMC events: a writable host gets one subscription to /events/<host>, the receiver's credentials in its HttpHeaders;
@@ -1253,12 +1491,19 @@ def test_subscribe():
         assert bmc[subs]["Members"] == [], bmc[subs]
     touched = []
     servers = [{"host": "127.1.0.1", "writable": True}, {"host": "10.0.0.9", "writable": False}]
-    env = {"EVENT_RECEIVER": "http://172.19.0.1:8088/", "EVENT_PASSWORD": "p"}
-    with patch.dict(os.environ, env), patch.object(rollout, "load_servers", lambda: servers), \
-         patch.object(rollout, "tunnel", lambda s: s), patch.object(rollout, "login", lambda t: None), \
+    with patch.dict(os.environ, {"EVENT_PASSWORD": "p"}), patch.object(rollout, "load_servers", lambda: servers), \
+         patch.object(rollout, "tunnel", lambda s: s), patch.object(rollout, "session", lambda t: contextlib.nullcontext()), \
          patch.object(rollout, "subscription", lambda t, d, h, r: touched.append((t["host"], d)) or ("created", "-")):
-        rollout.subscribe(SimpleNamespace(remove=False))
+        rows = rollout.subscribe("http://172.19.0.1:8088/")
     assert touched == [("127.1.0.1", dest)], touched
+    assert rows == [("127.1.0.1", "created", "-"), ("10.0.0.9", "skipped: not tagged writable", "-")], rows
+    # the rollout worker's activity, without the receiver's credentials: failed, not tried again
+    with patch.dict(os.environ, {"EVENT_PASSWORD": ""}):
+        try:
+            activities.subscribe_hosts("http://172.19.0.1:8088", False)
+            raise AssertionError("subscribed without the receiver's credentials")
+        except activities.ApplicationError as e:
+            assert e.non_retryable, e
 
 
 # The oem view's discovery: an Oem property and an Oem action of a standard resource, every property of a job only an
@@ -1298,13 +1543,12 @@ def test_network():
                  "SpeedMbps": 1000, "MACAddress": "52:54:00:12:34:56", "IPv4Addresses": [{"Address": "10.0.2.15"}]},
              "/redfish/v1/Chassis/1/NetworkAdapters/1/Ports/1": port("LinkDown", 25),
              "/redfish/v1/Managers/1/USBPorts/usb0": port(None, None)}
-    out = [line for line in poller.exposition({"host": "h"}, found, 1.0) if line.startswith("redfish_network")]
-    assert len(out) == 4 and not any("USBPorts" in line for line in out), out
-    assert any('ipv4="10.0.2.15"' in line and line.startswith("redfish_network_link{") and line.endswith(" 4")
-               for line in out), out
-    assert any('mac="6C:FE:54:9C:AD:D0"' in line and line.startswith("redfish_network_link{") and line.endswith(" 1")
-               for line in out), out
-    assert sorted(line.rsplit(" ", 1)[1] for line in out if "speed" in line) == ["1000", "25000"], out
+    out = [s for s in poller.exposition({"host": "h"}, found, 1.0) if s.name.startswith("redfish_network")]
+    assert len(out) == 4 and not any("USBPorts" in s.labels["resource"] for s in out), out
+    assert any(s.name == "redfish_network_link" and s.labels["ipv4"] == "10.0.2.15" and s.value == 4 for s in out), out
+    assert any(s.name == "redfish_network_link" and s.labels["mac"] == "6C:FE:54:9C:AD:D0" and s.value == 1
+               for s in out), out
+    assert sorted(s.value for s in out if s.name == "redfish_network_speed_mbps") == [1000, 25000], out
 
 
 # The exporter's log passes on a fake BMC and Loki: an SEL listed oldest first, one page; a log listed newest first,
@@ -1384,9 +1628,9 @@ def test_bmc_logs():
         bmc[f"{base}/IEL/Entries/1"])), "Ahead 1": ("Ahead", "OK", stamp(bmc[f"{base}/Ahead/Entries"]["Members"][0], 5)),
         **{e["Message"]: ("Lc", "OK", stamp(e)) for e in lc[:4]}}, sent
     assert f"{base}/Journal/Entries" not in fetched and f"{base}/Lc/Entries?$skip=6" not in fetched, fetched
-    assert f'redfish_log_entries{{host="h",log="{base}/SEL",name="SEL log"}} 3' in samples, samples
-    assert f'redfish_log_max_entries{{host="h",log="{base}/SEL",name="SEL log"}} 4096' in samples, samples
-    skew = [float(s.rsplit(" ", 1)[1]) for s in samples if s.startswith('redfish_bmc_clock_skew_seconds{host="h"}')]
+    assert poller.sample("redfish_log_entries", 3, host="h", log=f"{base}/SEL", name="SEL log") in samples, samples
+    assert poller.sample("redfish_log_max_entries", 4096, host="h", log=f"{base}/SEL", name="SEL log") in samples
+    skew = [s.value for s in samples if s.name == "redfish_bmc_clock_skew_seconds" and s.labels == {"host": "h"}]
     assert len(skew) == 1 and abs(skew[0] - 18000) <= 1, samples  # 5 hours, to the second its clock is read at
     # what is new only: an IEL entry read once isn't read again, nor Lc past the page of the entries it knows; a clock
     # at 1970 gets the read time. The IEL entry that didn't answer is read now, still a first read: 40 days old, it's
@@ -1410,11 +1654,12 @@ def test_bmc_logs():
     logs(sel, lc)
     loki["answer"] = None
     samples, sent = run()
-    assert not sent and 'redfish_log_pending{host="h"} 2' in samples, samples
+    assert not sent and poller.sample("redfish_log_pending", 2, host="h") in samples, samples
     loki["answer"] = (400, "entry with timestamp ... ignored, reason: 'entry too far behind',\nuser 'fake', total "
                            "ignored: 1 out of 2 for stream: {host=\"h\"}\n")
     samples, sent = run()
-    assert set(sent) == {"SEL 2", "SEL 3"} and 'redfish_log_refused{host="h"} 1' in samples, (sent, samples)
+    assert set(sent) == {"SEL 2", "SEL 3"} and poller.sample("redfish_log_refused", 1, host="h") in samples, \
+        (sent, samples)
     loki["answer"] = (204, "")
     logs(sel + [entry("SEL", 4, "1970-01-01T00:00:00Z")], lc)
     assert set(run()[1]) == {"SEL 4"}

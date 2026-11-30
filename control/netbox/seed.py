@@ -1,13 +1,13 @@
 """Seeds NetBox, the inventory's only source, in its Django shell: make control-up. It makes only what is missing, so
 NetBox's own edits stay:
-  the services' accounts, redfish_poller_sa, redfish_exporter_sa and redfish_rollout_sa: each may only view devices,
+  the services' accounts, redfish_poller_sa (the collect worker) and redfish_rollout_sa: each may only view devices,
     can't log in, and has one API token, read-only, NETBOX_TOKEN_<SERVICE> in control/netbox/.tokens.env, so it
     survives a new NetBox volume
   the sites lab and prod, the tags canary and writable, and each site's config context: how its BMCs are reached
   the lab's ten BMCs, when site lab has no device: bmc1 to bmc10 on 127.1.0.N, as lab/docker-compose.yaml runs them,
     NVIDIA GB200 NVL in racks r1 to r3 in turn, each tagged writable, bmc1 also canary
 A device is the server and its BMC how it's reached: its management-only interface bmc holds the BMC's address, the
-device's out-of-band IP. Prod's servers are added in NetBox (README.md, Production), each with the platform whose config context
+device's out-of-band IP. Prod's servers are added in NetBox (docs/netbox.md, Adding a production host), each with the platform whose config context
 names its BMC account.
   the firmware catalog's view: the firmware_image object type, the data source that pulls git every minute, and the
     event rule that runs firmware_catalog.py after each sync"""
@@ -23,7 +23,7 @@ from tenancy.models import Tenant
 from users.models import ObjectPermission, Token, User
 
 # Each service's account: it may only view devices, can't log in, and its one token is read-only
-for service in ("poller", "exporter", "rollout"):
+for service in ("poller", "rollout"):
     account, created = User.objects.get_or_create(username=f"redfish_{service}_sa")
     if created:
         account.set_unusable_password()

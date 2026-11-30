@@ -1,12 +1,17 @@
 # Redfish firmware tooling: `make` lists every target. The parts:
-#   poller.py       reads the resources each BMC's Redfish service exposes: health, firmware, inventory, telemetry
+#   poller.py       how the collect reads each BMC's Redfish resources, and the views of what it read
 #   rollout.py      plans firmware updates (pre-flight, a canary, then waves) and a host's steps; reports pipelines
-#   workflow.py     a pipeline as a Temporal workflow: plan, approval, canary, approval, waves, each after a gate
-#   pipeline.py     its activities, the site's worker, and start, approve, cancel
+#   workflows.py    the Temporal workflows: a pipeline (plan, approval, canary, approval, waves), the collect, the
+#                   subscriptions and the ingest
+#   activities.py   what the workflows do: Redfish, the state database, the ingest's scripts, through rollout.py and
+#                   poller.py
+#   worker.py       the workers: a site's rollout and collect workers, the control plane's ingest worker
+#   temporal_client_cli.py
+#                   the commands make runs: start, approve, cancel, report, plan, unlock, subscribe, ingest
 #   control/        the control plane, one per fleet: NetBox, the state database, Temporal, the approved store,
 #                   observability
-#   site/           a site, one per site: the exporter, a Prometheus agent, the image cache, the rollout worker; it
-#                   connects out only
+#   site/           a site, one per site: the collect worker, a Prometheus agent, the image cache, the rollout
+#                   worker; it connects out only
 #   lab/            the lab's hardware: 10 emulated OpenBMC BMCs, QEMU in Docker, the only BMCs the rollout updates
 # Every target runs on the lab unless SITE=prod: the real fleet in prod/, read-only.
 
@@ -14,10 +19,12 @@ SITE      ?= lab
 PY        := venv/bin/python
 VIEWS     := health firmware inventory telemetry capabilities diff
 WIDTH     := 200
-CONTROL   := docker compose -f control/docker-compose.yaml
+# the ingest worker runs in the repository, at its own path, as the account make runs as with the Docker socket's group
+CONTROL   := REPO_DIR=$(CURDIR) INGEST_USER=$$(id -u):$$(stat -c %g /var/run/docker.sock) \
+             docker compose -f control/docker-compose.yaml
 SITE_STACK = docker compose -p redfish-site-$(SITE) -f site/docker-compose.yaml
 LAB       := docker compose -f lab/docker-compose.yaml
-# a service's read-only NetBox token, from control/netbox/.tokens.env: $(call token,POLLER), EXPORTER or ROLLOUT
+# a service's read-only NetBox token, from control/netbox/.tokens.env: $(call token,POLLER) or ROLLOUT
 token      = NETBOX_TOKEN=$$(sed -n 's/^NETBOX_TOKEN_$(1)=//p' control/netbox/.tokens.env 2>/dev/null)
 # the rollout state database, where a pipeline keeps its plan, locks its hosts and adds its events, as the account
 # redfish_rollout_sa
@@ -25,10 +32,13 @@ DB         = STATE_DB=postgresql://redfish_rollout_sa:$$(sed -n 's/^REDFISH_ROLL
              2>/dev/null)@127.0.0.1:5432/rollout
 # Grafana's read-only account on it
 STATE_RO   = STATE_GRAFANA_PASSWORD=$$(sed -n 's/^GRAFANA_PASSWORD=//p' control/state/.state.env 2>/dev/null)
-# the rollout worker's NetBox token, the rollout's, beside the exporter's
-ROLLOUT_TOKEN = ROLLOUT_NETBOX_TOKEN=$$(sed -n 's/^NETBOX_TOKEN_ROLLOUT=//p' control/netbox/.tokens.env 2>/dev/null)
-# Temporal's CLI, from its admin tools' image, on the control plane's network
-TEMPORAL_CLI = $(CONTROL) run --rm --no-deps -T --entrypoint temporal temporal-schema --address temporal:7233
+# the workers' NetBox tokens: the rollout worker's, the rollout's; the collect worker's, the poller's
+ROLLOUT_TOKEN = ROLLOUT_$(call token,ROLLOUT) POLLER_$(call token,POLLER)
+# Temporal's CLI, from its admin tools' image, on the control plane's network: its profile control of
+# control/temporal/temporal.toml, the file the workers and commands read
+TEMPORAL_CLI = $(CONTROL) run --rm --no-deps -T -v $(CURDIR)/control/temporal/temporal.toml:/etc/temporal.toml:ro \
+               -e TEMPORAL_CONFIG_FILE=/etc/temporal.toml -e TEMPORAL_PROFILE=control --entrypoint temporal \
+               temporal-schema
 # the firmware dry-run and update work on
 FIRMWARE   = $(or $(COMPONENT),Manager (BMC))
 
@@ -38,16 +48,17 @@ ifeq ($(SITE),lab)
                IMAGE_CACHE=https://127.0.0.1:8443 $(DB)
   # pre-flight can't put OpenBMC versions in order, so the lab allows either direction
   PLAN_ARGS := --allow-downgrade
-  # the lab site: its exporter on :9101, its Prometheus agent on :9201, its rollout worker's metrics on :9301, and the
-  # image cache, as it updates firmware
-  SITE_ENV  := EXPORTER_PORT=9101 INTERVAL=10 AGENT_PORT=9201 WORKER_PORT=9301 COMPOSE_PROFILES=cache,events,rollout \
-               EVENT_PORT=8088
+  # the lab site: its BMCs' metrics on :9101, its Prometheus agent on :9201, its rollout worker's metrics on :9301, and
+  # the image cache, as it updates firmware; a collect every 5 min, which starts a pipeline when firmware drifted from
+  # the baseline, with the lab's plan options
+  SITE_ENV  := METRICS_PORT=9101 AGENT_PORT=9201 WORKER_PORT=9301 COMPOSE_PROFILES=cache,events,rollout \
+               EVENT_PORT=8088 COLLECT_INTERVAL=300 DRIFT_PIPELINES='{"allow_downgrade": true}'
 else ifeq ($(SITE),prod)
   # the BMC accounts, from prod/.env
   ENV       := set -a; [ ! -f prod/.env ] || . prod/.env; set +a; SITE=prod
-  # the production site: its exporter on :9102, its Prometheus agent on :9202, its BMCs' logs to Loki; no cache and
-  # no rollout worker, as it is only read
-  SITE_ENV  := EXPORTER_PORT=9102 INTERVAL=30 AGENT_PORT=9202 LOKI=http://127.0.0.1:3100 WORKER_PORT=9302
+  # the production site: its BMCs' metrics on :9102, its Prometheus agent on :9202, its BMCs' logs to Loki; no cache
+  # and no rollout worker, as it is only read; a collect every 5 min
+  SITE_ENV  := METRICS_PORT=9102 AGENT_PORT=9202 LOKI=http://127.0.0.1:3100 WORKER_PORT=9302 COLLECT_INTERVAL=300
 else
   $(error SITE is lab or prod, not "$(SITE)")
 endif
@@ -73,19 +84,25 @@ Control plane: one per fleet, every port on 127.0.0.1; the sites connect to it, 
                            Prometheus, Loki and Grafana (http://127.0.0.1:3000, account:
                            control/observability/grafana/.grafana.env). NetBox's worker pulls the committed firmware
                            catalog from git every minute. Give NetBox the services' read-only accounts
-                           (tokens: control/netbox/.tokens.env) and, when it has none, the lab's ten BMCs; ingest
-                           OpenBMC's two newest builds into the store when the catalog is missing (download; check
-                           them in a sandbox with no network; upload)
+                           (tokens: control/netbox/.tokens.env) and, when it has none, the lab's ten BMCs. Its
+                           ingest worker runs the firmware's ingest, a Temporal workflow; when the catalog is
+                           missing, an ingest of OpenBMC's two newest builds, approved already
   make control-down        stop it; its data stays in volumes
+  make ingest              download OpenBMC's two newest builds, check them in a sandbox with no network, then wait
+                           for an approval (make approve PIPELINE=ingest) to upload them into the store and write the
+                           lab's catalog
   make state               every host's lock, then each host's latest state, then each pipeline's result
-  make unlock HOST=...     give back a host's lock once a person checked it; several: HOST="a b"
+  make unlock HOST=...     give back a host's lock once a person checked it, with an event of who; several: HOST="a b"
 
 Site: one per site, SITE=lab (the default) or prod; every connection goes out, to the control plane
-  make site-up             start its exporter and Prometheus agent, which pushes to the control plane's Prometheus,
-                           the exporter its BMCs' new log entries to Loki every 5 min; on the lab also its HTTPS image
-                           cache on :8443, its event receiver (Vector) on :8088, which writes the BMCs' events to Loki,
-                           and its rollout worker, which runs the lab's pipelines: the only one that updates a BMC
-  make site-logs           follow its exporter's, agent's and rollout worker's logs
+  make site-up             start its collect worker, the only reader of its BMCs: the site's collect, a Temporal
+                           workflow every 5 min, each BMC read whole, its metrics for Prometheus, its snapshot and the
+                           views, its new log entries to Loki; on the lab, a pipeline when firmware drifted from the
+                           baseline, which waits for an approval; and its Prometheus agent, which pushes to the control
+                           plane's Prometheus. On the lab also its HTTPS image cache on :8443, its event receiver
+                           (Vector) on :8088, which writes the BMCs' events to Loki, and its rollout worker, which runs
+                           the lab's pipelines: the only one that updates a BMC
+  make site-logs           follow its workers' and agent's logs
   make site-down           stop it
 
 Lab: 10 emulated OpenBMC BMCs, QEMU in Docker, on 127.1.0.1-10
@@ -93,24 +110,25 @@ Lab: 10 emulated OpenBMC BMCs, QEMU in Docker, on 127.1.0.1-10
   make lab-down            stop them; each keeps its flash
   make lab-reset           stop them and wipe their flash: they boot the older build again; the store keeps its images
   make lab-clean           delete the BMCs' flash and the lab's catalog: lab-up then ingests the newest builds again
-  make subscribe           each BMC's EventService posts its events to the lab site's receiver, then Loki; lab-up runs
-                           it, again it keeps what is there, ARGS=--remove deletes them
+  make subscribe           each BMC's EventService posts its events to the lab site's receiver, then Loki: now, then
+                           every hour on a Temporal schedule, which keeps what is there; lab-up runs it. ARGS=--remove
+                           deletes them and the schedule
 
-Poller: reads every BMC's Redfish resources, never writes
-  make collect             crawl every BMC into <site>/snapshots/, which the views read
+Views: what the site's collect read, from <site>/snapshots/; it writes them all into <site>/reports/ too
   make health              health per host, then everything not OK, jobs to check and failed requests
   make firmware            firmware per host and per model, against the baseline
   make inventory           a row per host: identity, CPUs, GPUs, memory, drives, NICs, PSUs
   make telemetry           every sensor with its thresholds; hottest and highest power per host
   make capabilities        what each model can do: Redfish version, services, actions, update methods
-  make diff                what changed since the previous collect
+  make diff                what changed between the last two collects
   make oem [MODEL=...]     each model's vendor (Oem) extensions per BMC firmware, update-related first; discovery only
   make detail HOST=...     everything about one host
-  make views               every view into <site>/reports/ as HTML and JSON
 
 Rollout: firmware updates as a pipeline, a Temporal workflow: plan, approval, canary, approval, waves
-  make plan                pre-flight, read-only: per host, what it can update and how (COMPONENT for its waves)
+  make plan                pre-flight, read-only: per host, what it can update and how (COMPONENT for its waves); a
+                           standalone Temporal activity in the site's collect worker, its view in <site>/reports/plan.*
   make dry-run             the plan of COMPONENT and what each host would get; no firmware changes
+  make temporal ARGS=...   Temporal's CLI on the rollout namespace: workflow list, activity list, activity result...
   make update              start a pipeline, once make test passes, the lab only: the plan in the lab's worker, then
                            it waits for an approval; it follows the pipeline and shows its report
   make approve             start the stage that waits: the canary, then the waves once the canary passed
@@ -122,7 +140,7 @@ Rollout: firmware updates as a pipeline, a Temporal workflow: plan, approval, ca
                            success, a good one, the control
 
 COMPONENT is the firmware row to plan or update; dry-run and update take "Manager (BMC)" without it.
-PIPELINE=pipeline-... names another pipeline than the newest for approve, report and cancel.
+PIPELINE=pipeline-... names another pipeline than the newest for approve, report and cancel; ingest, the ingest.
 ARGS passes more options to the command, e.g. make health ARGS="--html health.html".
 ROLLOUT_ACTOR names who plans, approves or cancels, in the plan, the events and the report; without it, the account
 and host make runs as.
@@ -135,9 +153,9 @@ export HELP
 
 .DEFAULT_GOAL := help
 .DELETE_ON_ERROR:
-.PHONY: help setup test mutations catalog-test control-up control-down state unlock site-up site-logs site-down lab-up lab-down \
-        lab-reset lab-clean subscribe collect $(VIEWS) oem detail views plan dry-run update approve report watch cancel \
-        fault
+.PHONY: help setup test mutations catalog-test control-up control-down ingest state unlock site-up site-logs site-down lab-up lab-down \
+        lab-reset lab-clean subscribe $(VIEWS) oem detail plan dry-run temporal update approve report watch \
+        cancel fault
 
 help:
 	@printf '%s\n' "$$HELP"
@@ -162,24 +180,26 @@ catalog-test:
 	  --interface python < tests/test_firmware_catalog.py
 
 # ---- Control plane ----
-# Up, then NetBox's seed (the services' accounts and tokens, the sites, and the lab's BMCs when it has none), then
-# the ingest into the store when the catalog is missing: download-fw-package.sh downloads, verify-fw-package.sh checks
-# in the sandbox, with no network, and lists what passed, promote-store-fw-package.sh uploads what it listed. The
-# sandbox's image is built first, as a build inside run would print onto the list. Every package the catalog names must
-# then be in the store: a store that just started answers before its volumes are registered, so each read is retried
-# for 30 s. Temporal's namespace, rollout, made once: a closed workflow's history kept 30 days, as Loki keeps events
+# Up, then Temporal's namespace, rollout, made once: a closed workflow's history kept 30 days, as Loki keeps events.
+# Then the ingest worker, which needs the namespace, and the sandbox's image, which it runs. Then NetBox's seed (the
+# services' accounts and tokens, the sites, and the lab's BMCs when it has none), then the ingest into the store when
+# the catalog is missing, approved by make itself: download-fw-package.sh downloads, verify-fw-package.sh checks in the
+# sandbox, with no network, and lists what passed, promote-store-fw-package.sh uploads what it listed. Every package
+# the catalog names must then be in the store: a store that just started answers before its volumes are registered, so
+# each read is retried for 30 s
 control-up: control/netbox/.netbox.env control/netbox/.tokens.env control/state/.state.env \
             control/temporal/.temporal.env control/observability/grafana/.grafana.env
 	python3 control/observability/grafana/prod_dashboards.py
 	$(STATE_RO) $(CONTROL) up --detach --wait --remove-orphans
 	@$(TEMPORAL_CLI) operator namespace describe --namespace rollout > /dev/null 2>&1 || \
 	  $(TEMPORAL_CLI) operator namespace create --namespace rollout --retention 30d
+	$(CONTROL) build sandbox
+	$(CONTROL) --profile ingest up --detach --wait --build ingest-worker
 	$(CONTROL) exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell --no-startup --no-imports \
 	  --interface python < control/netbox/seed.py
 	[ -f control/catalog/lab/images.yaml ] && [ -f control/catalog/lab/baseline.yaml ] && [ -f lab/bmc.mtd ] || \
-	  { ./control/ingest/download-fw-package.sh && $(CONTROL) build sandbox && \
-	    $(CONTROL) run --rm -T sandbox > control/ingest/staging/verified && \
-	    ./control/ingest/promote-store-fw-package.sh control/ingest/staging/verified; }
+	  $(TEMPORAL_CLI) workflow execute --type Ingest --task-queue ingest --workflow-id ingest \
+	    --input '{"approved_by": "make control-up"}'
 	@for f in $$(sed -n 's/.*{file: "\([^"]*\)".*/\1/p' control/catalog/lab/images.yaml); do \
 	  ok=; for i in 1 2 3 4 5 6 7 8 9 10; do \
 	    $(CONTROL) exec -T store wget -q --spider "http://127.0.0.1:8888/buckets/firmware/$$f" && { ok=1; break; }; sleep 3; \
@@ -188,7 +208,7 @@ control-up: control/netbox/.netbox.env control/netbox/.tokens.env control/state/
 	done
 
 control-down:
-	$(CONTROL) down
+	$(CONTROL) --profile ingest down
 
 state:
 	@$(CONTROL) exec -T state-postgres psql -U rollout -d rollout -c 'SELECT * FROM host_locks ORDER BY host' \
@@ -196,20 +216,25 @@ state:
 	      FROM host_state ORDER BY host, at DESC" \
 	  -c 'SELECT pipeline, result, started, ended FROM pipeline_results ORDER BY pipeline DESC LIMIT 10'
 
-# A person checked the host: its lock goes, whichever pipeline held it
+# A person checked the host: its lock goes, whichever pipeline held it, and an event says who gave it back. A
+# standalone activity on the site's rollout worker
 unlock:
 	$(if $(HOST),,$(error set HOST, e.g. make unlock HOST=127.1.0.1))
-	@echo "DELETE FROM host_locks WHERE host = ANY(string_to_array(:'hosts', ' ')) RETURNING *" | \
-	  $(CONTROL) exec -T state-postgres psql -U rollout -d rollout -v hosts="$(HOST)"
+	$(ENV) $(PY) temporal_client_cli.py unlock $(HOST)
+
+# The firmware's ingest, in the control plane's ingest worker: it waits for make approve PIPELINE=ingest before the
+# upload; ARGS=--approve approves it now
+ingest:
+	$(PY) temporal_client_cli.py ingest $(ARGS)
 
 # ---- Site ----
-# The site's exporter and agent, and on the lab the image cache; SITE_ENV sets each site's ports
+# The site's collect worker and agent, and on the lab the image cache, the event receiver and the rollout worker;
+# SITE_ENV sets each site's ports
 site-up: $(if $(filter lab,$(SITE)),lab/cache/tls.crt site/.events.env)
-	$(ENV) $(DB) $(SITE_ENV) $(call token,EXPORTER) $(ROLLOUT_TOKEN) $(SITE_STACK) up --detach --build --wait \
-	  --remove-orphans
+	$(ENV) $(DB) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) up --detach --build --wait --remove-orphans
 
 site-logs:
-	$(ENV) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) logs --follow exporter prometheus-site-agent \
+	$(ENV) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) logs --follow collect-worker prometheus-site-agent \
 	  $(if $(filter lab,$(SITE)),rollout-worker)
 
 site-down:
@@ -244,9 +269,6 @@ lab/cache/tls.crt:
 	  -keyout lab/cache/tls.key -out $@ 2>/dev/null
 
 # ---- Poller ----
-collect:
-	$(ENV) $(call token,POLLER) $(PY) poller.py collect $(ARGS)
-
 $(VIEWS):
 	$(ENV) $(PY) poller.py $@ $(ARGS)
 
@@ -257,49 +279,46 @@ detail:
 	$(if $(HOST),,$(error set HOST, e.g. make detail HOST=127.1.0.1))
 	$(ENV) $(PY) poller.py detail $(HOST) $(ARGS)
 
-views:
-	@mkdir -p $(SITE)/reports
-	@for v in $(VIEWS) oem; do \
-	  $(ENV) COLUMNS=$(WIDTH) $(PY) poller.py $$v --html $(SITE)/reports/$$v.html --json $(SITE)/reports/$$v.json \
-	    > /dev/null || exit 1; \
-	  echo "$(SITE)/reports/$$v.html  $(SITE)/reports/$$v.json"; \
-	done
-
 # ---- Rollout ----
+# The plan and the dry run: a standalone Temporal activity in the site's collect worker (make site-up), read-only
 plan:
-	$(ENV) $(call token,ROLLOUT) $(PY) rollout.py plan $(if $(COMPONENT),"$(COMPONENT)") $(PLAN_ARGS) \
-	  $(if $(HOST),--hosts $(HOST)) $(ARGS)
+	$(ENV) $(PY) temporal_client_cli.py plan $(if $(COMPONENT),"$(COMPONENT)") $(PLAN_ARGS) $(if $(HOST),--hosts $(HOST)) $(ARGS)
 
 dry-run:
-	$(ENV) $(call token,ROLLOUT) $(PY) rollout.py plan "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
+	$(ENV) $(PY) temporal_client_cli.py plan "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
 
 # The pipeline runs in the lab's rollout worker (make site-up), which reads the plan's files from this repository
 update: test
 	$(LAB_ONLY)
-	$(ENV) $(PY) pipeline.py start "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
+	$(ENV) $(PY) temporal_client_cli.py start "$(FIRMWARE)" $(PLAN_ARGS) $(ARGS)
 
 approve:
 	$(LAB_ONLY)
-	$(ENV) $(PY) pipeline.py approve $(if $(PIPELINE),--pipeline $(PIPELINE)) $(ARGS)
+	$(ENV) $(PY) temporal_client_cli.py approve $(if $(PIPELINE),--pipeline $(PIPELINE)) $(ARGS)
 
 report:
-	$(ENV) $(DB) $(PY) rollout.py report $(if $(PIPELINE),--pipeline $(PIPELINE)) $(if $(HOST),--host $(HOST)) $(ARGS)
+	$(ENV) $(DB) $(PY) temporal_client_cli.py report $(if $(PIPELINE),--pipeline $(PIPELINE)) $(if $(HOST),--host $(HOST)) $(ARGS)
 
 watch:
-	$(ENV) $(DB) watch -c -n 5 "COLUMNS=$(WIDTH) FORCE_COLOR=1 $(PY) rollout.py report"
+	$(ENV) $(DB) watch -c -n 5 "COLUMNS=$(WIDTH) FORCE_COLOR=1 $(PY) temporal_client_cli.py report"
+
+# Temporal's CLI on the rollout namespace, e.g. make temporal ARGS="activity list", or a plan as a standalone activity:
+# make temporal ARGS='activity execute --type plan_view --task-queue site-lab-read --activity-id plan-1
+#   --start-to-close-timeout 30m --input "{\"component\": \"Manager (BMC)\"}"'
+temporal:
+	@$(TEMPORAL_CLI) $(ARGS)
 
 # A person stops a pipeline: a signal to its workflow, with who, which it checks before each wave and during a soak.
 # The wave under way finishes first: a host is never stopped mid-flash
 cancel:
-	$(ENV) $(PY) pipeline.py cancel $(if $(PIPELINE),--pipeline $(PIPELINE))
+	$(ENV) $(PY) temporal_client_cli.py cancel $(if $(PIPELINE),--pipeline $(PIPELINE))
 
 # Each lab BMC's EventService to the lab site's event receiver, at the address the BMCs reach the host on: their
-# network's gateway
-subscribe: site/.events.env
+# network's gateway. In the rollout worker, which has the receiver's credentials: now, then every hour
+subscribe:
 	$(LAB_ONLY)
-	set -a; . site/.events.env; set +a; $(ENV) $(call token,ROLLOUT) \
-	  EVENT_RECEIVER=http://$$(docker network inspect redfish-lab_default -f '{{(index .IPAM.Config 0).Gateway}}'):8088 \
-	  $(PY) rollout.py subscribe $(ARGS)
+	$(ENV) $(PY) temporal_client_cli.py subscribe \
+	  --receiver http://$$(docker network inspect redfish-lab_default -f '{{(index .IPAM.Config 0).Gateway}}'):8088 $(ARGS)
 
 fault:
 	$(LAB_ONLY)
@@ -310,7 +329,7 @@ fault:
 # Grafana's admin account is yours to choose: make doesn't make it
 control/observability/grafana/.grafana.env:
 	@echo "First create $@ with GRAFANA_ADMIN_USERNAME=... and GRAFANA_ADMIN_PASSWORD=...: Grafana's admin" \
-	  "account (README, Quick start)"; exit 1
+	  "account (README, The lab)"; exit 1
 
 # NetBox's secrets, random and made once: never shown, read from the file
 control/netbox/.netbox.env:
@@ -325,7 +344,7 @@ control/netbox/.netbox.env:
 control/netbox/.tokens.env:
 	@umask 077; python3 -c 'import secrets, string; \
 	r = lambda n: "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(n)); \
-	print("".join(f"NETBOX_TOKEN_{s}=nbt_{r(12)}.{r(40)}\n" for s in ("POLLER", "EXPORTER", "ROLLOUT")), end="")' > $@
+	print("".join(f"NETBOX_TOKEN_{s}=nbt_{r(12)}.{r(40)}\n" for s in ("POLLER", "ROLLOUT")), end="")' > $@
 	@echo "Made $@: the services' read-only NetBox tokens"
 
 # Its passwords, random and made once: never shown, read from the file. The owner's, the rollout's (redfish_rollout_sa)

@@ -1,8 +1,7 @@
-"""The rollout pipeline's workflow, Rollout, one per pipeline: plan → approval → canary → approval → waves → report.
-Only the orchestration: where the pipeline is, the approvals, the waves max_parallel at once, the gate after each, the
-soak's timer, a cancel. Temporal replays this code after a restart, in its sandbox, so it must stay deterministic: no
-I/O, no clock but workflow.now(), nothing random. Everything else is an activity of pipeline.py, called here by name
-and run by the site's worker; rollout.gate() is pure, so it's passed through to the sandbox as it is."""
+"""The workflows (4): Rollout, one per pipeline (plan → approval → canary → approval → waves → report); Collect,
+scheduled polling metrics using redfish standard to retrieve metrics for the hosts, which starts a pipeline when
+firmware drifted from the baseline; Subscribe, scheduled EventService subscriptions; Ingest, the firmware's way in
+(download → check → approval → promote)."""
 import asyncio
 from datetime import timedelta
 
@@ -123,7 +122,7 @@ class Rollout:
                                                start_to_close_timeout=timedelta(hours=1), retry_policy=ONCE)
         policy, waves = plan["rollout"], plan["waves"]
         for stage in ("canary", "waves"):
-            mine = {name: hosts for name, hosts in waves.items() if (name == "canary") == (stage == "canary")}
+            mine = rollout.stage_waves(waves, stage)
             if not mine:
                 continue
             self.status, self.waiting = f"awaiting approval of the {stage}", stage
@@ -150,3 +149,86 @@ class Rollout:
         self.status = "ended"
         return await workflow.execute_activity("report", pipeline, start_to_close_timeout=timedelta(minutes=5),
                                                retry_policy=DATABASE)
+
+
+# The site's collect, on a schedule the read worker keeps (worker.py): NetBox's hosts, each read into its snapshot by
+# an activity of its own, all at once, then the views written from the snapshots. Only a summary per host passes
+# through Temporal: a snapshot stays a file of the site's, as a crawl is up to megabytes. A host that can't be read is
+# left out, not the run; its snapshot stays the last one read
+@workflow.defn
+class Collect:
+    @workflow.run
+    async def run(self) -> dict:
+        servers = await workflow.execute_activity("inventory", start_to_close_timeout=timedelta(minutes=2),
+                                                  retry_policy=RetryPolicy(maximum_attempts=3))
+        reads = await asyncio.gather(*(workflow.execute_activity(
+            "collect_host", server, start_to_close_timeout=timedelta(minutes=15), heartbeat_timeout=HEARTBEAT,
+            retry_policy=RetryPolicy(maximum_attempts=2)) for server in servers), return_exceptions=True)
+        failed = [s["host"] for s, r in zip(servers, reads) if isinstance(r, BaseException)]
+        views = await workflow.execute_activity("write_views", start_to_close_timeout=timedelta(minutes=10),
+                                                retry_policy=RetryPolicy(maximum_attempts=2))
+        # firmware drifted from the baseline: a pipeline for it, which plans and waits for a person's approval as any
+        # does, and outlives this collect; the activity says when (a site with pipelines, none in the last day)
+        drift = await workflow.execute_activity("drift_pipeline", start_to_close_timeout=timedelta(minutes=5),
+                                                retry_policy=RetryPolicy(maximum_attempts=2))
+        pipeline = None
+        if drift:
+            pipeline = f"pipeline-{workflow.now():%Y%m%dT%H%M%SZ}"
+            await workflow.start_child_workflow("Rollout", drift["start"], id=pipeline, task_queue=drift["queue"],
+                                                parent_close_policy=workflow.ParentClosePolicy.ABANDON)
+        return {"read": [r for r in reads if not isinstance(r, BaseException)], "failed": failed, "views": views,
+                "pipeline": pipeline}
+
+
+# Each writable host's EventService subscribed to the site's event receiver, on a schedule the rollout worker keeps:
+# what a BMC reset or a lost subscription undoes is made again; one that is there is kept
+@workflow.defn
+class Subscribe:
+    @workflow.run
+    async def run(self, receiver: str) -> list:
+        return await workflow.execute_activity("subscribe_hosts", args=[receiver, False],
+                                               start_to_close_timeout=timedelta(minutes=10),
+                                               retry_policy=RetryPolicy(maximum_attempts=2))
+
+
+# The firmware's way in, on the ingest worker: the vendor's newest packages downloaded, each checked in the sandbox
+# (no network, its signatures against the pinned key), then a person's approval, then promoted into the store and the
+# catalog written. A download is tried again; the check and the promotion once each. start: {"approved_by": who} when
+# what started it approved already, as make control-up does for a lab's first catalog
+@workflow.defn
+class Ingest:
+    def __init__(self) -> None:
+        self.status, self.waiting, self.approved = "downloading", None, None
+
+    @workflow.query
+    def state(self) -> dict:
+        return {"status": self.status, "waiting": self.waiting}
+
+    @workflow.update
+    def approve(self, actor: str) -> str:
+        self.approved = actor
+        return f"the promotion approved by {actor}"
+
+    @approve.validator
+    def approvable(self, actor: str) -> None:
+        if not self.waiting:
+            raise ValueError(f"nothing to promote waits for an approval: {self.status}")
+
+    @workflow.run
+    async def run(self, start: dict) -> dict:
+        await workflow.execute_activity("download_packages", start_to_close_timeout=timedelta(hours=1),
+                                        retry_policy=RetryPolicy(maximum_attempts=3))
+        self.status = "checking in the sandbox"
+        verified = await workflow.execute_activity("verify_packages", start_to_close_timeout=timedelta(minutes=30),
+                                                   retry_policy=ONCE)
+        if not verified:
+            self.status = "nothing passed the check"
+            return {"verified": [], "promoted": None}
+        self.status = f"awaiting approval to promote {', '.join(line.split()[2] for line in verified)}"
+        self.waiting, self.approved = "promote", start.get("approved_by")
+        await workflow.wait_condition(lambda: self.approved is not None)
+        self.status, self.waiting = f"promoting, approved by {self.approved}", None
+        promoted = await workflow.execute_activity("promote_packages", start_to_close_timeout=timedelta(minutes=30),
+                                                   retry_policy=ONCE)
+        self.status = "promoted"
+        return {"verified": verified, "approved_by": self.approved, "promoted": promoted}
