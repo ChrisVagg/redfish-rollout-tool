@@ -113,7 +113,7 @@ BMC ──POST each event─────────────────▶ 
                     collect, rollout, ingest workers ◀──poll tasks── Temporal
 ```
 
-![Temporal: one server in the control plane, two namespaces (rollout, 30 days: Rollout, HostUpdate, Subscribe, Ingest, the Updates approve and stop; collect, 12 h: Collect), their schedules and task queues; the four workers and their 23 activities; the five workflows step by step](docs/temporal-architecture.svg)
+![Temporal: one server in the control plane, two namespaces (rollout, 30 days: Rollout, HostUpdate, Subscribe, Ingest, the Updates approve and stop; collect, 12 h: Collect), their schedules and task queues; the four workers and their 22 activities; the five workflows step by step, a collect's reads in parallel in one worker, a thread per host; versions and replay](docs/temporal-architecture.svg)
 
 ![Metrics: each site's agent scrapes the collect worker's BMC metrics and the rollout worker's Temporal SDK metrics and remote-writes them to the control plane's Prometheus, which also scrapes the Temporal server; Grafana queries it](docs/prometheus-architecture.svg)
 

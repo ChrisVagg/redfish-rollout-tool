@@ -181,7 +181,7 @@ The ID is the host's, so every update a BMC has had, across pipelines, is one se
 
 ![Temporal UI · the workflows with ID 127.1.0.1@site-lab: one HostUpdate run per pipeline that reached this BMC, each completed, with its start and end](temporal/host-updates.png)
 
-![Temporal: one server in the control plane, two namespaces (rollout, 30 days: Rollout, HostUpdate, Subscribe, Ingest, the Updates approve and stop; collect, 12 h: Collect), their schedules and task queues; the four workers and their 23 activities; the five workflows step by step](temporal-architecture.svg)
+![Temporal: one server in the control plane, two namespaces (rollout, 30 days: Rollout, HostUpdate, Subscribe, Ingest, the Updates approve and stop; collect, 12 h: Collect), their schedules and task queues; the four workers and their 22 activities; the five workflows step by step, a collect's reads in parallel in one worker, a thread per host; versions and replay](temporal-architecture.svg)
 
 The code follows Temporal's roles: `workflows.py` holds only deterministic code, which the sandbox replays;
 `activities.py` does the I/O; `worker.py` runs one worker per task queue; `temporal_client_cli.py` is a client. `rollout.py` and
