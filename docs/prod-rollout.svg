@@ -100,7 +100,7 @@
     <path class="edge g-wf" d="M300 98H316" marker-end="url(#pro-wf)"/>
     <path class="edge g-wf" d="M580 98H596" marker-end="url(#pro-wf)"/>
     <rect class="cut" x="20" y="32" width="860" height="216" rx="10"/>
-    <text class="band" x="20" y="274">02 · PER-TARGET REDFISH EXECUTION</text>
+    <text class="band" x="20" y="274">02 · PER-TARGET REDFISH EXECUTION · EACH TARGET ITS OWN WORKFLOW: A WRITE RUNS ONCE, A READ IS RETRIED</text>
     <path class="edge g-wf" d="M730 232V296H300V312" marker-end="url(#pro-wf)"/>
     <text class="elabel" x="470" y="300" text-anchor="middle">one admitted target at a time per slot</text>
     <rect class="box" x="40" y="314" width="520" height="167" rx="8"/>

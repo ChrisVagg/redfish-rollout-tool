@@ -104,7 +104,7 @@ The result, the counts, the timelines and the step times come from the state dat
 `pipeline_hosts`, `events`), the steps' detail from Loki; a link opens the pipeline's workflow in Temporal's UI.
 **The engine** row below says why pipelines would stall, from Temporal's and the worker's metrics: whether the site's
 worker is connected, its slots in use, how long work waited for it, failures (a step that raised, workflow code that
-no longer replays, a worker lost mid-host), each activity's runs and p50/p95 (`update_host` is one host's steps), and
+no longer replays, a worker lost mid-host), each activity's runs and p50/p95 (the `host_*` activities are one host's steps), and
 how close a pipeline's history comes to Temporal's limits.
 The Fleet dashboard tells a BMC resetting for its update from one down by the worker's `rollout_host_updating`.
 

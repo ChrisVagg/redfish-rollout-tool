@@ -42,9 +42,10 @@ Detail: [telemetry.md](docs/telemetry.md) (what is read, metrics, logs, events) 
 
 A **pipeline** updates one firmware component on a set of hosts: plan, approval, canary per hardware model, approval,
 then growing waves with a gate and a soak after each. Every host goes pre-flight → drain → update → reset →
-post-check → undrain, or is rolled back. It runs as a [Temporal](https://temporal.io) workflow, so it survives a
-restart of its worker or of Temporal, and every step is written to an append-only events table before and after it
-runs. Writes have three gates: `make update` refuses `SITE=prod`, each stage waits for a person's `make approve`, and
+post-check → undrain, or is rolled back. It runs as a [Temporal](https://temporal.io) workflow, and each host as a
+child workflow of its own whose steps are activities: a step that writes to a BMC runs once, one that only reads is
+tried again, so a pipeline survives a restart of its worker or of Temporal. Every step is written to an append-only
+events table before and after it runs. Writes have three gates: `make update` refuses `SITE=prod`, each stage waits for a person's `make approve`, and
 a stage only touches hosts tagged `writable` in NetBox.
 
 | Faults tried on the lab (`make fault SCENARIO=…`) | What the rollout does |
@@ -55,6 +56,7 @@ a stage only touches hosts tagged `writable` in NetBox.
 | `bad-checksum`: the image doesn't match the catalog's sha256 | pre-flight blocks every host; no BMC touched |
 | `no-return`: the BMC isn't back after its reset | nothing verified: `needs_attention`, locked for a person |
 | `hybrid`: one good, one unhealthy, one rejected host in wave 1 | wave 1 is strict: halt; wave 2 never starts |
+| the rollout worker killed (`docker kill`) while a BMC reboots, by hand | a minute later Temporal runs the wait again on the restarted worker; the host ends as it would have |
 
 ![The report of the hybrid scenario: canary passed, wave 1 halted, wave 2 untouched](docs/runs/hybrid.svg)
 
@@ -71,8 +73,8 @@ What the tool guarantees, whoever runs it:
 | A bad image reaches few hosts | a canary per hardware model, then growing waves, at most `max_per_rack` per rack; a gate after each wave halts on failure |
 | Only the approved image reaches a BMC | its signature checked at ingest against a pinned key; its sha256 checked against the catalog before every push |
 | The plan is what was approved | the plan freezes its inputs (file sha256s, NetBox entries, each BMC's identity); a stage refuses to start if any changed, or if a host isn't tagged `writable` |
-| One actor per host | a PostgreSQL lock per host, taken all-or-nothing per stage; locks never expire, a person releases them |
-| Nothing is retried blindly | a host's update is never re-run: a worker lost mid-flash leaves the host `needs_attention`, read again before anything acts on it |
+| One actor per host | a PostgreSQL lock per host, taken all-or-nothing per stage; locks never expire, a person releases them, never while the pipeline holding one may still act on its host |
+| Nothing is retried blindly | a step that writes to a BMC (push, StartUpdate, reset, drain) is never re-run: a worker lost during one leaves the host `needs_attention`, read again before anything acts on it; only the steps that read are tried again |
 | A failed host is never left half-done | rolled back to the version before and verified, or drained, locked and flagged for a person |
 | Everything is on record | every step written to an append-only events table before and after it runs; who planned, approved and cancelled; Temporal's history of each pipeline |
 
@@ -90,10 +92,10 @@ plane** per fleet, a **site** per data centre (lab, prod), and the **hardware** 
 | **Ingest worker + sandbox** | control | downloads vendor firmware, verifies it in a sandbox with no network, waits for an approval, promotes it | Temporal; the store |
 | **Approved store** (SeaweedFS) | control | the approved images | filled by the ingest; read by each site's cache |
 | **State database** (PostgreSQL) | control | plans, the append-only events, one lock per host; the views Grafana and `make report` read | written by the rollout worker |
-| **Temporal** (server, UI) | control | runs the workflows: Rollout, Collect (every 5 min), Subscribe (hourly), Ingest; durable timers, approvals, cancels | every worker connects out to it |
+| **Temporal** (server, UI) | control | runs the workflows in two namespaces: `rollout`, kept 30 days, the Rollout and a HostUpdate per host, Subscribe (hourly), Ingest; `collect`, kept 12 h, the Collect (every 5 min) and the plans; durable timers, approvals, cancels | every worker connects out to it |
 | **Prometheus, Loki, Grafana** | control | metrics and logs, 30 days; dashboards per site | sites remote-write and push to them; Grafana also reads the state database |
 | **Collect worker** | site | the only reader of the BMCs: the crawl, metrics, logs, snapshots, `make plan` and `make dry-run` | BMCs (GET), NetBox, Loki, Temporal |
-| **Rollout worker** | site | the only writer to the BMCs: runs pipelines | BMCs (GET, POST), NetBox, state database, Loki, Temporal, image cache |
+| **Rollout worker** | site | the only writer to the BMCs: runs pipelines, a workflow per host | BMCs (GET, POST), NetBox, state database, Loki, Temporal, image cache |
 | **Prometheus agent** | site | scrapes the workers' `/metrics` | remote-writes to Prometheus |
 | **Image cache** (nginx, HTTPS) | site | serves approved images near the BMCs | fetches from the store on a miss |
 | **Event receiver** (Vector) | site, lab | takes the events the BMCs post | pushes to Loki |
@@ -111,17 +113,49 @@ BMC ──POST each event─────────────────▶ 
                     collect, rollout, ingest workers ◀──poll tasks── Temporal
 ```
 
-![Temporal: the server, its schedules and task queues in the control plane; the ingest worker; each site's rollout and collect workers, with their workflows and activities](docs/temporal-architecture.svg)
+![Temporal: one server in the control plane, two namespaces (rollout, 30 days: Rollout, HostUpdate, Subscribe, Ingest, the Updates approve and stop; collect, 12 h: Collect), their schedules and task queues; the four workers and their 23 activities; the five workflows step by step](docs/temporal-architecture.svg)
+
+![Metrics: each site's agent scrapes the collect worker's BMC metrics and the rollout worker's Temporal SDK metrics and remote-writes them to the control plane's Prometheus, which also scrapes the Temporal server; Grafana queries it](docs/prometheus-architecture.svg)
 
 ![NetBox: the ten lab servers, each with its rack, model and out-of-band IP](docs/netbox/devices.png)
 
 Detail: [netbox.md](docs/netbox.md) (inventory, the catalog in NetBox) · [telemetry.md](docs/telemetry.md#where-the-data-lives)
-(where each store's data comes from) · [rollout.md](docs/rollout.md#the-rollout-in-temporal) (the code's Temporal roles).
+(where each store's data comes from) · [rollout.md](docs/rollout.md#the-rollout-in-temporal) (the code's Temporal roles,
+more of Temporal's UI).
+
+### A pipeline in Temporal
+
+Every pipeline is a workflow, `pipeline-<UTC time>`, and every host it updates a child workflow, `<host>@site-<site>`,
+so a host's steps, attempts and results are one search away in Temporal's UI (http://127.0.0.1:8233, read-only).
+
+![Temporal UI · a pipeline's timeline on the ten lab BMCs: the plan, the canary's approval, the canary's host workflow, its soak timer, the second approval, wave 1's three host workflows side by side, a soak, wave 2's six host workflows side by side, the gates and the report](docs/temporal/pipeline-timeline.png)
+
+A whole pipeline on the ten lab BMCs, 13 minutes: the canary's host workflow, a one-minute soak timer, then wave 1's
+three and wave 2's six host workflows side by side, about 3½ minutes each, most of it the BMC's reboot.
+
+![Temporal UI · one host's workflow, 127.1.0.1@site-lab, in the unhealthy scenario with its worker killed: host_update pushes the image, host_reset resets the BMC, the worker is killed during host_wait, whose first attempt fails red a minute later, when its heartbeat stops; attempt 2 runs on the restarted worker; the injected post-check failure, then the rollback's update, reset, wait and post-check, and host_done: rolled back](docs/temporal/host-worker-lost.png)
+
+One host's workflow: the canary of `make fault SCENARIO=unhealthy`, its worker killed during the BMC's reboot. The
+wait, a read, runs again (↻ 2) and the host goes on to its rollback, `rolled_back` as without the kill. A write step lost this way
+would have ended the host `needs_attention` instead.
+
+| In Temporal's UI | What it tells |
+|---|---|
+| a pipeline's **Timeline** | where the time goes: each host's update, the soak timers, the waits for an approval; how many hosts ran at once |
+| a pipeline's **Relationships** | each host's workflow and how it ended |
+| a host's **Pending Activities** | the step under way, its attempt (of 3 for a read, 1 for a write), its last heartbeat, sent every 10 s: none for a minute means its worker is gone |
+| a host's **Event History**, compact | each step's attempt and result, the Redfish outcome in one line |
+| `WorkflowId = '127.1.0.1@site-lab'` | every update that BMC has had, across pipelines |
 
 ## The update lifecycle
 
 From a vendor's package to a verified host, in eight steps. Each step says what it does in standard Redfish, what this
-repository runs, and what production adds.
+repository runs, and what production adds. Steps 3 to 8 run on every host, twice behind an operator's approval:
+
+```
+ingest ─▶ plan ─▶ APPROVAL 1 ─▶ canary: steps 3-8 per host ─▶ gate, soak ─▶ APPROVAL 2 ─▶ waves: steps 3-8 per host,
+                  (operator)                                                (operator)    a gate and a soak after each
+```
 
 ![The rollout: plan, canary and waves on the ten lab BMCs, step by step](docs/lab-rollout.svg)
 
@@ -174,7 +208,18 @@ adds what the BMC itself says (`Updateable`, `LowestSupportedVersion`, `MaxImage
 component, the BMC first, then BIOS: the BMC carries the others' updates. Cross-component prerequisites ("BIOS 3.1 needs
 BMC ≥ X") aren't modelled; production would add a `requires:` per image, checked at pre-flight.
 
-The plan then waits for a person: `make approve` starts the canary, a second approval the waves.
+**Two approvals by an operator.** Nothing touches a BMC until a person says so, and the waves don't start on the
+canary's result alone:
+
+| | Asked for | The operator checks | `make approve` then |
+|---|---|---|---|
+| **Approval 1: the canary** | as soon as the plan is saved | the plan: which hosts go in the canary and each wave, every pre-flight verdict and why (`make report`, the Pipeline dashboard) | the canary stage takes its hosts' locks and runs steps 3 to 8 on one host per model |
+| **Approval 2: the waves** | only once the canary has passed its gate and its soak; a canary that failed halts the pipeline instead | the canary's evidence: the version it runs now, its health, its Task and reset (`make report HOST=…`, the Host dashboard) | the waves stage takes its locks and runs the waves, a gate and a soak after each |
+
+Each approval is a Temporal Update to the pipeline's workflow, recorded as an event with who gave it
+(`ROLLOUT_ACTOR`). The pipeline waits for it with no time limit, holding no lock; `make cancel` ends it instead. An
+approval with nothing waiting is refused, and a stage whose inputs changed since the plan refuses to start even when
+approved.
 
 ### 3. Pre-flight checks
 
@@ -198,20 +243,21 @@ Only when the reset in step 6 restarts the host: the firmware's `RelatedItem` po
 `Chassis` (BIOS, system firmware). A BMC update resets only the BMC, so the host keeps running its jobs and is never
 drained; that is the lab's case, every drain is `skipped`.
 
-Here the drain is a command in `policy.yaml` with `{node}` filled in, run inside the host's activity and expected to
+Here the drain is a command in `policy.yaml` with `{node}` filled in, run as a step of the host's workflow and expected to
 return only once the node is empty. Production's command asks a person at the terminal, as the control plane can't
 reach the hosts' scheduler.
 
-**With Temporal, the drain becomes an activity, and a signal is how the scheduler answers.** A signal can't make an API
-call; it carries a message *into* a running workflow. So:
+**In Temporal the drain is a step of the host's own workflow (`HostUpdate`), and a signal is how the scheduler
+answers.** A signal can't make an API call; it carries a message *into* a running workflow. So:
 
 1. a `drain` activity calls the scheduler's API (Slurm: `scontrol update nodename=… state=drain reason=…` or
    slurmrestd; Kubernetes: cordon, then the Eviction API), then polls until the node is empty, heart-beating to
    Temporal, failing the host after a timeout;
-2. or, when the scheduler can call back, the activity only requests the drain and the workflow waits for a
+2. or, when the scheduler can call back, the activity only requests the drain and the host's workflow waits for a
    `node_drained` signal (sent by a Slurm epilog or a Kubernetes controller), with a timeout:
    `workflow.wait_condition(lambda: drained, timeout=…)`;
-3. a person's confirmation becomes a Temporal Update, like `make approve`, instead of a prompt on a terminal.
+3. a person's confirmation becomes a Temporal Update to the host's workflow, like `make approve`, instead of a prompt
+   on a terminal.
 
 Undrain is the same activity in reverse, after the post-check. A host that can't be recovered stays drained.
 
@@ -264,7 +310,8 @@ Read the BMC again (the firmware inventory is re-read for up to 3 minutes, as a 
   values. No BMC here offers one, so each version reads `self-reported`.
 
 After each wave, the **soak** waits and runs the post-check again on its hosts; then the **gate** counts the wave's
-failures against `strict_waves` and `failure_rate` and lets the next wave start, or halts the pipeline.
+failures against `strict_waves` and `failure_rate` and lets the next wave start, or halts the pipeline. After the
+canary's gate, the next wave never starts by itself: the pipeline waits for the operator's **approval 2** (step 2).
 
 ![Lab · Pipeline: every host's numbered steps, the checks, and the decision log](docs/grafana/lab/pipeline-pass-hosts.png)
 
@@ -300,15 +347,15 @@ The pipeline halts by itself; nothing is left running. What a person does next:
    fleet back to the old version instead, approve it in `baseline.yaml` and run the same pipeline: a downgrade, so it
    needs `--allow-downgrade` (the lab's `make update` passes it).
 
-`make cancel` stops a running pipeline cleanly: the wave under way finishes, no host is left mid-flash, the locks go
-back.
+`make cancel` stops a running pipeline cleanly: no host starts after it, the hosts under way finish so none is left
+mid-flash, the locks go back.
 
 ## Testing
 
 | Layer | Command | What it proves |
 |---|---|---|
-| Unit | `make test`: 49 tests, ~4 s, no BMC | the decisions that stop a bad image, on a real lab BMC's recorded Redfish data with one fact changed per case; the workflow in Temporal's time-skipping test server. `make update` runs it first |
-| Mutation | `make mutations`: 83 cases | each safety rule broken the way a careless edit would (a downgrade let through, versions compared as text, a held lock ignored, a stage started unapproved…); the test that guards it must fail. 83 of 83 do |
+| Unit | `make test`: 51 tests, ~12 s, no BMC | the decisions that stop a bad image, on a real lab BMC's recorded Redfish data with one fact changed per case; the workflow in Temporal's time-skipping test server; the workflows replayed against lab histories. `make update` runs it first |
+| Mutation | `make mutations`: 99 cases | each safety rule broken the way a careless edit would (a downgrade let through, versions compared as text, a held lock ignored, a stage started unapproved…); the test that guards it must fail. 99 of 99 do |
 | Catalog sync | `make catalog-test` | the catalog's sync into NetBox, against NetBox itself, rolled back after |
 | Fault injection | `make fault SCENARIO=…`: 7 scenarios | the real pipeline on the lab's BMCs, past the network boundary the unit tests stop at |
 
@@ -340,7 +387,7 @@ GRAFANA_ADMIN_PASSWORD=...
 
 ```sh
 make setup                   # the venv
-make test                    # 49 unit tests on recorded Redfish data, no BMC needed, ~4 s
+make test                    # 51 unit tests on recorded Redfish data, no BMC needed, ~12 s
 make lab-up                  # control plane, lab site, OpenBMC's two newest builds ingested, the 10 BMCs (~10 min)
 make health                  # what the collect read: health per host, everything not OK
 make dry-run                 # the plan: canary, waves, what each host would get; read-only
@@ -366,7 +413,7 @@ Then open Grafana (http://127.0.0.1:3000, Lab folder), NetBox (http://127.0.0.1:
 | bring in firmware | `make ingest`, then `make approve PIPELINE=ingest` |
 | BMC events | `make subscribe` (`lab-up` runs it) · `ARGS=--remove` |
 | Temporal | `make temporal ARGS="workflow list"` |
-| test the safety rules | `make mutations` (83 careless edits, each must fail a test) · `make catalog-test` |
+| test the safety rules | `make mutations` (99 careless edits, each must fail a test) · `make catalog-test` |
 
 Or ask a BMC yourself:
 
@@ -383,7 +430,7 @@ only the BMC's own firmware is updated, never a BIOS; there is no drain to do, t
 one model behaves one way (push only, `OnReset` only, Tasks but no Jobs, one bank, no SPDM). Its signing key is
 OpenBMC's development key, whose private half is public, so the ingest's checks show the method and protect nothing.
 All three parts share one host, with no authentication on Temporal (who approved is a claim), secrets in git-ignored
-files, and no alerting. Production has only been read.
+files, and no alerting. Production is only read: no rollout worker runs there and no host is tagged `writable`.
 
 Before it is production-ready, the repository needs:
 

@@ -1,7 +1,13 @@
-# The sites' workers and make's commands (temporal_client_cli.py), on the host's network
+# The pipelines: the sites' rollout workers and make's commands (temporal_client_cli.py), on the host's network
 [profile.default]
 address = "127.0.0.1:7233"
 namespace = "rollout"
+
+# The collects and the plans: the sites' collect workers and make plan. Their own namespace, whose closed histories go
+# after 12 h (make control-up), as their metrics are Prometheus's and their logs Loki's
+[profile.collect]
+address = "127.0.0.1:7233"
+namespace = "collect"
 
 # The control plane's own: the ingest worker and Temporal's CLI, on its compose network
 [profile.control]

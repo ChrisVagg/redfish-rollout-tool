@@ -2999,7 +2999,7 @@
    "id": 33,
    "type": "stat",
    "title": "Hosts updating now",
-   "description": "Hosts whose update steps (update_host) run now, every pipeline of the site together",
+   "description": "Hosts whose update steps (their HostUpdate workflow's activities) run now, every pipeline of the site together",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -3346,7 +3346,7 @@
    "id": 38,
    "type": "table",
    "title": "Activities in the time range: runs and how long they took",
-   "description": "The activities of the site's pipelines that ended in the time range: update_host is one host's steps (pre-flight to undrain or rollback), soak_check a wave's soak check, plan_stage the plan. A host still updating shows once it ended. From the worker's histograms, so p50 and p95 are bucket estimates",
+   "description": "The activities of the site's pipelines that ended in the time range: host_preflight to host_done are one host's steps (pre-flight, drain, update, reset, wait, post-check, end), soak_check a wave's soak check, plan_stage the plan. A host still updating shows once it ended. From the worker's histograms, so p50 and p95 are bucket estimates",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"

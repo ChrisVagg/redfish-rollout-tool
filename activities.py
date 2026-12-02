@@ -15,19 +15,20 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from types import SimpleNamespace
 
 from rich.console import Console
 from rich.text import Text
 from temporalio import activity
+from temporalio.client import WorkflowExecutionStatus
 from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 
 import poller
 import rollout
 from constants import BASELINE, IMAGES, NEXT_STEP, QUEUE, REPO, RETRY_AFTER, SITE
-from helpers import load, show
+from helpers import show
 
 log = logging.getLogger("redfish")
 READER = SERVED = None  # the collect worker's, set by worker.py: its BMC sessions and log reads, the metrics it serves
@@ -137,8 +138,14 @@ def begin_stage(pipeline: str, stage: str, start: dict) -> None:
     hosts = stage_hosts(plan, stage)
     with fatal():
         servers = rollout.load_servers()
+    # Outside the lab a catalog file is approved by its commit: one git didn't have as planned isn't approved. The lab's
+    # scenarios plan with catalogs they write themselves
+    uncommitted = [f for f, a in (plan.get("approvals") or {}).items() if not a or a["modified"]] \
+        if SITE.name != "lab" else []
     if changed := rollout.changed_inputs(plan):
         why = f"changed since the plan was approved: {', '.join(changed)}"
+    elif uncommitted:
+        why = f"not committed in git when planned, so not approved: {', '.join(uncommitted)}"
     elif changed := rollout.changed_hosts(plan, servers, hosts):
         why = f"changed in the inventory since the plan was approved: {', '.join(changed)}"
     elif refused := [h for h in hosts if plan["servers"][h].get("writable") is not True]:
@@ -164,23 +171,68 @@ def begin_stage(pipeline: str, stage: str, start: dict) -> None:
     rollout.push_event(began, {})
 
 
-# Steps 2 to 6 on one host, read and pre-flighted again first: rollout.run_host. While it runs, the worker's
-# rollout_host_updating{host} is 1, so the fleet dashboard tells a BMC resetting for its update from one down. Never
-# cut: a cancel of its workflow doesn't stop it
-@activity.defn(no_thread_cancel_exception=True)
-def update_host(pipeline: str, stage: str, wave: str, host: str, start: dict) -> dict:
-    ctx, (rec, saving) = context(pipeline), recorder(pipeline, stage, wave)
-    policy = {**ctx["policy"], "faults": dict(start["faults"]), "reset_timeout": start["reset_timeout"]}
+# ---- A host's steps: the activities of its HostUpdate workflow (workflows.py), on the rollout worker. job: the
+# pipeline, stage, wave, host, its fault (lab testing) and reset timeout. Never cut: no cancel stops one ----
+
+# One step of a host's update: its server and policy from the pipeline's plan, its events to the state database (in
+# before it ends) and Loki, its heartbeat. While it runs the worker's rollout_host_updating{host} is 1, so the fleet
+# dashboard tells a BMC resetting for its update from one down
+@contextmanager
+def host_step(job):
+    ctx, (rec, saving) = context(job["pipeline"]), recorder(job["pipeline"], job["stage"], job["wave"])
     updating = activity.metric_meter().create_gauge(
-        "rollout_host_updating", "1 while a host's update steps run").with_additional_attributes({"host": host})
+        "rollout_host_updating", "1 while a host's update steps run").with_additional_attributes({"host": job["host"]})
     updating.set(1)
     try:
         with heartbeat():
-            o = rollout.run_host(ctx["plan"]["servers"][host], ctx["plan"]["component"], ctx["baselines"], policy, rec)
-            flush(saving)
+            yield SimpleNamespace(server=ctx["plan"]["servers"][job["host"]], key=ctx["plan"]["component"],
+                                  baselines=ctx["baselines"], rec=rec, policy={
+                                      **ctx["policy"], "fault": job["fault"], "reset_timeout": job["reset_timeout"]})
     finally:
+        flush(saving)
         updating.set(0)
-    return {k: o.get(k) for k in ("host", "state", "from", "now", "detail", "target", "before")}
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_preflight(job: dict) -> dict:
+    with host_step(job) as s:
+        return rollout.preflight_host(s.server, s.key, s.baselines, s.policy, s.rec)
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_drain(job: dict, which: str) -> tuple:
+    with host_step(job) as s:
+        return rollout.drain_host(s.server, which, s.policy, s.rec)
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_update(job: dict, image: dict, want: str, identity: dict, phase: str) -> dict:
+    with host_step(job) as s:
+        return rollout.push_update(s.server, s.key, image, want, identity, s.policy, s.rec, phase)
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_reset(job: dict, act: dict, restarted: bool, phase: str) -> tuple:
+    with host_step(job) as s:
+        return rollout.send_reset(s.server, act, restarted, s.policy, s.rec, phase)
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_wait(job: dict, act: dict, sent: str, restarted: bool, phase: str) -> tuple:
+    with host_step(job) as s:
+        return rollout.wait_reset(s.server, act, sent, restarted, s.policy, s.rec, phase)
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_post_check(job: dict, want: str, before: dict, phase: str) -> tuple:
+    with host_step(job) as s:
+        return rollout.post_flight(s.server, s.key, want, before, s.policy, s.rec, phase)
+
+
+@activity.defn(no_thread_cancel_exception=True)
+def host_done(job: dict, state: str, detail: str, pre: dict) -> dict:
+    with host_step(job) as s:
+        return rollout.end_host(s.server, s.key, state, detail, pre, s.rec)
 
 
 # The soak's check, once its timer ran out: the wave's updated hosts read again, as the post-check did, max_parallel at
@@ -308,56 +360,68 @@ def plan_view(options: dict) -> dict:
                                           for kind in ("txt", "json", "html")]}
 
 
-# ---- Around the pipelines: the drift (the collect worker's), the locks a person gives back and the EventService
-# subscriptions (the rollout worker's, standalone or scheduled) ----
+# ---- Around the pipelines: the locks a person gives back and the EventService subscriptions (the rollout worker's,
+# standalone or scheduled) ----
 
 # A plan's options, as make plan has them: any a start leaves out
 PLAN = {"component": None, "hosts": None, "baseline": os.path.relpath(BASELINE, REPO),
         "images": os.path.relpath(IMAGES, REPO), "allow_downgrade": False, "accept_no_rollback": False,
         "canary_per_model": None, "waves": None, "max_per_rack": None, "failure_rate": None}
-# The plan options of the pipeline a collect starts when firmware drifted from its baseline, JSON: the lab's
-# {"allow_downgrade": true}. Unset, as on prod, which is only read: the collect starts none
-DRIFT_PIPELINES = os.environ.get("DRIFT_PIPELINES")
-
-
-# After a collect, from its snapshots: the pipeline for the first component some hosts don't run the baseline of, the
-# BMC before the BIOS, on those hosts. It plans and waits for a person's approval as any pipeline does. None when the
-# site starts none, nothing drifted, or a pipeline of the site runs or started in the last day: a drift a person left
-# unapproved, or one a pipeline couldn't fix, isn't started again every collect. {"queue", "start"} for the workflow
-@activity.defn
-async def drift_pipeline() -> dict | None:
-    if not DRIFT_PIPELINES:
-        return None
-    behind = await asyncio.to_thread(lambda: rollout.drift(load(), rollout.load_catalog(BASELINE)))
-    if not behind:
-        return None
-    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-    async for w in activity.client().list_workflows(
-            f"WorkflowType = 'Rollout' AND TaskQueue = '{QUEUE}' AND "
-            f"(ExecutionStatus = 'Running' OR StartTime > '{since}')"):
-        log.info("drift: %s behind, but %s started %s: none started", ", ".join(behind), w.id, w.start_time)
-        return None
-    component, hosts = next(iter(behind.items()))
-    log.info("drift: %s behind on %s: a pipeline for it", component, ", ".join(hosts))
-    return {"queue": QUEUE, "start": {"plan": {**PLAN, **json.loads(DRIFT_PIPELINES), "component": component,
-                                               "hosts": hosts},
-                                      "faults": [], "reset_timeout": 900, "actor": f"collect-{SITE.name}",
-                                      "scenario": "drift"}}
 
 
 # A person checked the hosts a pipeline left for them: each one's lock given back, whichever pipeline held it, and an
-# event of who did, in one transaction, so the record says who released what. A standalone activity on the rollout
-# worker, the state database's writer. (host, the pipeline whose lock it was, or "no lock") per host
+# event of who did, in one transaction, so the record says who released what. Not a host whose pipeline still runs and
+# hasn't left it for a person (needs_attention): that pipeline may be updating it, or about to, and a second one would
+# take it. A standalone activity on the rollout worker, the state database's writer. (host, what was done) per host
 @activity.defn
-def unlock_hosts(hosts: list, actor: str) -> list:
+async def unlock_hosts(hosts: list, actor: str) -> list:
+    held = await asyncio.to_thread(lock_holders, hosts)
+    live = [p for p in held if await runs(p)]
+    # a host's own update (HostUpdate, its ID <host>@<queue>), which outlives a pipeline that ended halfway
+    updating = [h for h in hosts if await runs(f"{h}@{QUEUE}")]
+    return await asyncio.to_thread(release_locks, hosts, actor, live, updating)
+
+
+# The pipelines holding the hosts' locks
+def lock_holders(hosts) -> set:
+    with rollout.connect() as db:
+        return {p for p, in db.execute("SELECT pipeline FROM host_locks WHERE host = ANY(%s)", (hosts,))}
+
+
+# Whether a pipeline's workflow still runs, as Temporal says: one it no longer has doesn't
+async def runs(pipeline) -> bool:
+    try:
+        return (await activity.client().get_workflow_handle(pipeline).describe()).status == \
+            WorkflowExecutionStatus.RUNNING
+    except RPCError as e:
+        if e.status != RPCStatusCode.NOT_FOUND:
+            raise
+        return False
+
+
+# Each host's lock given back, but not one whose update still runs (updating), nor one held by a pipeline in live that
+# hasn't left the host for a person; the release events in the same transaction
+def release_locks(hosts, actor, live, updating) -> list:
     rows, released = [], []
     with rollout.connect() as db, db.transaction():
         for host in hosts:
-            held = db.execute("DELETE FROM host_locks WHERE host = %s RETURNING pipeline, stage", (host,)).fetchone()
-            if held:
-                released.append({**rollout.event(host, "unlock", "released", actor=actor), "pipeline": held[0],
-                                 "stage": held[1]})
-            rows.append((host, held[0] if held else "no lock"))
+            held = db.execute("SELECT pipeline, stage FROM host_locks WHERE host = %s", (host,)).fetchone()
+            if not held:
+                rows.append((host, "no lock"))
+                continue
+            pipeline, stage = held
+            left = db.execute("SELECT state FROM events WHERE pipeline = %s AND host = %s AND step = 'done' "
+                              "ORDER BY id DESC LIMIT 1", (pipeline, host)).fetchone()
+            if host in updating:
+                rows.append((host, f"kept: its update {host}@{QUEUE} still runs; wait for it to end"))
+                continue
+            if pipeline in live and left != ("needs_attention",):
+                rows.append((host, f"kept: {pipeline} still runs on it; make cancel, or wait for it to end"))
+                continue
+            db.execute("DELETE FROM host_locks WHERE host = %s AND pipeline = %s", (host, pipeline))
+            released.append({**rollout.event(host, "unlock", "released", actor=actor), "pipeline": pipeline,
+                             "stage": stage})
+            rows.append((host, f"released from {pipeline}"))
         rollout.insert(db, released)
     for e in released:
         rollout.push_event(e, {})
@@ -415,7 +479,7 @@ def promote_packages() -> str:
 
 # Each worker's activities, by its mode (worker.py)
 BY_WORKER = {
-    "rollout": [plan_stage, begin_stage, update_host, soak_check, record, end_stage, report, unlock_hosts,
-                subscribe_hosts],
-    "read": [read_inventory, collect_host, write_views, plan_view, drift_pipeline],
+    "rollout": [plan_stage, begin_stage, host_preflight, host_drain, host_update, host_reset, host_wait,
+                host_post_check, host_done, soak_check, record, end_stage, report, unlock_hosts, subscribe_hosts],
+    "read": [read_inventory, collect_host, write_views, plan_view],
     "ingest": [download_packages, verify_packages, promote_packages]}

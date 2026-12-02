@@ -10,9 +10,10 @@ services:
     stop_grace_period: 1h
     # from make: its own NetBox token, the rollout's; the state database's rollout account; Loki and the image cache. A
     # site's BMC accounts from <site>/.env; the event receiver's credentials, which its subscriptions carry, from
-    # .events.env: never a Temporal input, which Temporal keeps
+    # .events.env: never a Temporal input, which Temporal keeps. BUILD, make's: its code's build, so compose recreates
+    # it when the code changed (constants.BUILD), the repo being mounted, not in the image
     environment: [SITE, LAB_USERNAME, LAB_PASSWORD, "NETBOX_TOKEN=${ROLLOUT_NETBOX_TOKEN:?}", STATE_DB, LOKI, IMAGE_CACHE,
-                  "WORKER_METRICS=127.0.0.1:${WORKER_PORT:?}"]
+                  "WORKER_METRICS=127.0.0.1:${WORKER_PORT:?}", BUILD]
     env_file: [{path: "../${SITE:?}/.env", required: false}, {path: .events.env, required: false}]
     # the repo read-only; the copies of the images it fetched from the image cache
     volumes: ["..:/app:ro", "../${SITE}/spool:/app/${SITE}/spool"]
@@ -26,12 +27,11 @@ services:
     entrypoint: [python, worker.py, read]
     # a stop lets the reads under way finish first; one still going after it is cut, and its collect reads it again
     stop_grace_period: 15m
-    # IMAGE_CACHE: the plan checks each image's sha256, fetched from the site's cache into a spool of its own.
-    # DRIFT_PIPELINES, the lab's: a collect that finds firmware off its baseline starts a pipeline, which waits for a
-    # person's approval; unset on prod, which is only read
+    # IMAGE_CACHE: the plan checks each image's sha256, fetched from the site's cache into a spool of its own. BUILD:
+    # as the rollout worker's
     environment: [SITE, LAB_USERNAME, LAB_PASSWORD, "NETBOX_TOKEN=${POLLER_NETBOX_TOKEN:?}", LOKI,
                   "COLLECT_INTERVAL=${COLLECT_INTERVAL:?}", "METRICS_LISTEN=127.0.0.1:${METRICS_PORT:?}",
-                  LOG_STATE=/state, IMAGE_CACHE, SPOOL=/spool, DRIFT_PIPELINES]
+                  LOG_STATE=/state, IMAGE_CACHE, SPOOL=/spool, BUILD]
     env_file: [{path: "../${SITE:?}/.env", required: false}]
     volumes: ["..:/app:ro", "../${SITE}/snapshots:/app/${SITE}/snapshots", "../${SITE}/reports:/app/${SITE}/reports",
               "../schemas:/app/schemas", "log-state:/state", "plan-spool:/spool"]

@@ -2,5 +2,5 @@
 # manufacturer or model, so its model reads "- -". The lab boots build 1804 and this approves build 1805, so make update
 # updates it. To roll the lab back and forth, swap which line is commented.
 "- -":
-  "Manager (BMC)": "3.2.0-dev-138-gda6ef3c762.1795747954.7749302"  # build 1805
-  # "Manager (BMC)": "3.2.0-dev-130-gd5ad07e39b.1795488710.535761"  # build 1804, the one the lab boots
+  #"Manager (BMC)": "3.2.0-dev-138-gda6ef3c762.1795747954.7749302"  # build 1805
+  "Manager (BMC)": "3.2.0-dev-130-gd5ad07e39b.1795488710.535761"  # build 1804, the one the lab boots

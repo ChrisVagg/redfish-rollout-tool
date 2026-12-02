@@ -17,6 +17,8 @@
 
 SITE      ?= lab
 PY        := venv/bin/python
+# the workers' build, a sha256 of their code (constants.BUILD): given to them, so a change of the code recreates them
+BUILD      = $(shell $(PY) -c 'import constants; print(constants.BUILD)')
 VIEWS     := health firmware inventory telemetry capabilities diff
 WIDTH     := 200
 # the ingest worker runs in the repository, at its own path, as the account make runs as with the Docker socket's group
@@ -49,10 +51,9 @@ ifeq ($(SITE),lab)
   # pre-flight can't put OpenBMC versions in order, so the lab allows either direction
   PLAN_ARGS := --allow-downgrade
   # the lab site: its BMCs' metrics on :9101, its Prometheus agent on :9201, its rollout worker's metrics on :9301, and
-  # the image cache, as it updates firmware; a collect every 5 min, which starts a pipeline when firmware drifted from
-  # the baseline, with the lab's plan options
+  # the image cache, as it updates firmware; a collect every 5 min
   SITE_ENV  := METRICS_PORT=9101 AGENT_PORT=9201 WORKER_PORT=9301 COMPOSE_PROFILES=cache,events,rollout \
-               EVENT_PORT=8088 COLLECT_INTERVAL=300 DRIFT_PIPELINES='{"allow_downgrade": true}'
+               EVENT_PORT=8088 COLLECT_INTERVAL=300
 else ifeq ($(SITE),prod)
   # the BMC accounts, from prod/.env
   ENV       := set -a; [ ! -f prod/.env ] || . prod/.env; set +a; SITE=prod
@@ -72,7 +73,11 @@ Setup
   make setup               create venv/ and install requirements.txt
   make test                the rollout's decisions on recorded Redfish data, in seconds, no BMC needed; the
                            pipeline's workflow in Temporal's test server (downloaded once, about 30 MB); the
-                           state database's tests need it, else they're skipped
+                           workflows replayed against lab histories (tests/histories); the state database's tests
+                           need it, else they're skipped
+  make histories           record those histories: of each workflow, the lab's richest recent run this checkout
+                           replays, its actors and host made generic. After a change make test can't replay, once no
+                           older run is open
   make mutations           break each safety rule of the tools, in a copy: each break must fail a test
   make catalog-test        the firmware catalog's sync in NetBox itself, from a throwaway git repository; everything it
                            does is rolled back. Needs make control-up
@@ -92,16 +97,19 @@ Control plane: one per fleet, every port on 127.0.0.1; the sites connect to it, 
                            for an approval (make approve PIPELINE=ingest) to upload them into the store and write the
                            lab's catalog
   make state               every host's lock, then each host's latest state, then each pipeline's result
-  make unlock HOST=...     give back a host's lock once a person checked it, with an event of who; several: HOST="a b"
+  make unlock HOST=...     give back a host's lock once a person checked it, with an event of who; several: HOST="a b".
+                           Refused while its pipeline still runs on it, unless it left the host needs_attention
 
 Site: one per site, SITE=lab (the default) or prod; every connection goes out, to the control plane
   make site-up             start its collect worker, the only reader of its BMCs: the site's collect, a Temporal
                            workflow every 5 min, each BMC read whole, its metrics for Prometheus, its snapshot and the
-                           views, its new log entries to Loki; on the lab, a pipeline when firmware drifted from the
-                           baseline, which waits for an approval; and its Prometheus agent, which pushes to the control
+                           views, its new log entries to Loki; and its Prometheus agent, which pushes to the control
                            plane's Prometheus. On the lab also its HTTPS image cache on :8443, its event receiver
                            (Vector) on :8088, which writes the BMCs' events to Loki, and its rollout worker, which runs
-                           the lab's pipelines: the only one that updates a BMC
+                           the lab's pipelines: the only one that updates a BMC. A worker is recreated when its code
+                           changed (a new build), once every running workflow replays on it (make replay)
+  make replay              replay every running workflow against this checkout: what the workers it starts would
+                           do with each at its next step
   make site-logs           follow its workers' and agent's logs
   make site-down           stop it
 
@@ -128,13 +136,14 @@ Rollout: firmware updates as a pipeline, a Temporal workflow: plan, approval, ca
   make plan                pre-flight, read-only: per host, what it can update and how (COMPONENT for its waves); a
                            standalone Temporal activity in the site's collect worker, its view in <site>/reports/plan.*
   make dry-run             the plan of COMPONENT and what each host would get; no firmware changes
-  make temporal ARGS=...   Temporal's CLI on the rollout namespace: workflow list, activity list, activity result...
+  make temporal ARGS=...   Temporal's CLI on the pipelines' namespace, rollout: workflow list, activity list...; the
+                           collects' and plans' with --namespace collect
   make update              start a pipeline, once make test passes, the lab only: the plan in the lab's worker, then
                            it waits for an approval; it follows the pipeline and shows its report
   make approve             start the stage that waits: the canary, then the waves once the canary passed
   make report              the newest pipeline's report: the verdict, then every host (HOST=... for its steps)
   make watch               follow a running pipeline from a second terminal; or the Temporal UI, step by step
-  make cancel              stop the running pipeline before its next wave: the wave under way finishes, no host is
+  make cancel              stop the running pipeline: no host starts after it, the hosts under way finish so none is
                            left mid-flash, and the locks go back
   make fault SCENARIO=...  a bad update on the lab: silent-fail, unhealthy, rejected, bad-checksum, no-return, hybrid;
                            success, a good one, the control
@@ -155,7 +164,7 @@ export HELP
 .DELETE_ON_ERROR:
 .PHONY: help setup test mutations catalog-test control-up control-down ingest state unlock site-up site-logs site-down lab-up lab-down \
         lab-reset lab-clean subscribe $(VIEWS) oem detail plan dry-run temporal update approve report watch \
-        cancel fault
+        cancel fault replay histories
 
 help:
 	@printf '%s\n' "$$HELP"
@@ -180,7 +189,8 @@ catalog-test:
 	  --interface python < tests/test_firmware_catalog.py
 
 # ---- Control plane ----
-# Up, then Temporal's namespace, rollout, made once: a closed workflow's history kept 30 days, as Loki keeps events.
+# Up, then Temporal's namespaces, made once: rollout, the pipelines', a closed workflow's history kept 30 days, as Loki
+# keeps events; collect, the collects' and plans', kept 12 h, as their metrics are Prometheus's and their logs Loki's.
 # Then the ingest worker, which needs the namespace, and the sandbox's image, which it runs. Then NetBox's seed (the
 # services' accounts and tokens, the sites, and the lab's BMCs when it has none), then the ingest into the store when
 # the catalog is missing, approved by make itself: download-fw-package.sh downloads, verify-fw-package.sh checks in the
@@ -189,12 +199,16 @@ catalog-test:
 # each read is retried for 30 s
 control-up: control/netbox/.netbox.env control/netbox/.tokens.env control/state/.state.env \
             control/temporal/.temporal.env control/observability/grafana/.grafana.env
+	chmod 600 control/observability/grafana/.grafana.env  # its admin password: yours only, as make's secrets are
 	python3 control/observability/grafana/prod_dashboards.py
 	$(STATE_RO) $(CONTROL) up --detach --wait --remove-orphans
 	@$(TEMPORAL_CLI) operator namespace describe --namespace rollout > /dev/null 2>&1 || \
 	  $(TEMPORAL_CLI) operator namespace create --namespace rollout --retention 30d
+	@$(TEMPORAL_CLI) operator namespace describe --namespace collect > /dev/null 2>&1 || \
+	  $(TEMPORAL_CLI) operator namespace create --namespace collect --retention 12h
 	$(CONTROL) build sandbox
-	$(CONTROL) --profile ingest up --detach --wait --build ingest-worker
+	$(PY) temporal_client_cli.py replay
+	BUILD=$(BUILD) $(CONTROL) --profile ingest up --detach --wait --build ingest-worker
 	$(CONTROL) exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell --no-startup --no-imports \
 	  --interface python < control/netbox/seed.py
 	[ -f control/catalog/lab/images.yaml ] && [ -f control/catalog/lab/baseline.yaml ] && [ -f lab/bmc.mtd ] || \
@@ -216,8 +230,8 @@ state:
 	      FROM host_state ORDER BY host, at DESC" \
 	  -c 'SELECT pipeline, result, started, ended FROM pipeline_results ORDER BY pipeline DESC LIMIT 10'
 
-# A person checked the host: its lock goes, whichever pipeline held it, and an event says who gave it back. A
-# standalone activity on the site's rollout worker
+# A person checked the host: its lock goes, whichever pipeline held it, and an event says who gave it back; not while
+# that pipeline still runs on it. A standalone activity on the site's rollout worker
 unlock:
 	$(if $(HOST),,$(error set HOST, e.g. make unlock HOST=127.1.0.1))
 	$(ENV) $(PY) temporal_client_cli.py unlock $(HOST)
@@ -231,7 +245,18 @@ ingest:
 # The site's collect worker and agent, and on the lab the image cache, the event receiver and the rollout worker;
 # SITE_ENV sets each site's ports
 site-up: $(if $(filter lab,$(SITE)),lab/cache/tls.crt site/.events.env)
-	$(ENV) $(DB) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) up --detach --build --wait --remove-orphans
+	$(ENV) $(PY) temporal_client_cli.py replay
+	$(ENV) $(DB) $(SITE_ENV) BUILD=$(BUILD) $(ROLLOUT_TOKEN) $(SITE_STACK) up --detach --build --wait --remove-orphans
+
+# Every running workflow replayed against this checkout's workflows.py, as the workers it starts would continue each:
+# site-up and control-up run it first, so a change a running pipeline can't replay recreates no worker
+replay:
+	$(ENV) $(PY) temporal_client_cli.py replay
+
+# The histories make test replays: of each workflow, the lab's richest recent run this checkout replays, into
+# tests/histories/
+histories:
+	$(PY) temporal_client_cli.py histories
 
 site-logs:
 	$(ENV) $(SITE_ENV) $(ROLLOUT_TOKEN) $(SITE_STACK) logs --follow collect-worker prometheus-site-agent \
@@ -303,13 +328,13 @@ watch:
 	$(ENV) $(DB) watch -c -n 5 "COLUMNS=$(WIDTH) FORCE_COLOR=1 $(PY) temporal_client_cli.py report"
 
 # Temporal's CLI on the rollout namespace, e.g. make temporal ARGS="activity list", or a plan as a standalone activity:
-# make temporal ARGS='activity execute --type plan_view --task-queue site-lab-read --activity-id plan-1
-#   --start-to-close-timeout 30m --input "{\"component\": \"Manager (BMC)\"}"'
+# make temporal ARGS='activity execute --namespace collect --type plan_view --task-queue site-lab-read --activity-id
+#   plan-1 --start-to-close-timeout 30m --input "{\"component\": \"Manager (BMC)\"}"'
 temporal:
 	@$(TEMPORAL_CLI) $(ARGS)
 
-# A person stops a pipeline: a signal to its workflow, with who, which it checks before each wave and during a soak.
-# The wave under way finishes first: a host is never stopped mid-flash
+# A person stops a pipeline: an Update to its workflow, with who, which it checks before each host and during a soak;
+# refused when it was cancelled already or has ended. The hosts under way finish first: never stopped mid-flash
 cancel:
 	$(ENV) $(PY) temporal_client_cli.py cancel $(if $(PIPELINE),--pipeline $(PIPELINE))
 

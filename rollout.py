@@ -25,10 +25,11 @@ unless --allow-downgrade, and a component without a rollback path unless --accep
                     every host's steps with their evidence, --host one host's; --save FILE writes it all as JSON
                     (rollout-report/2) for services.
 
-The update itself, steps 2 to 6 wave by wave, is workflows.py's: a Temporal workflow per pipeline, which the site's
-worker runs with the functions here, a host's steps (run_host), its locks and events in the state database, the gates.
-Here too what the site's workers do around it: drift() finds what a pipeline is needed for, and subscribe() gives each
-writable host's EventService a subscription to the site's event receiver.
+The update itself, steps 2 to 6 wave by wave, is workflows.py's: a Temporal workflow per pipeline, and one per host
+(HostUpdate) whose steps are the functions here (preflight_host, drain_host, push_update, send_reset, wait_reset,
+post_flight, end_host), its locks and events in the state database, the gates.
+Here too what the rollout worker does around it: subscribe() gives each writable host's EventService a subscription
+to the site's event receiver.
 
 
 The site is the fleet: SITE=prod (the default) or SITE=lab. Its hosts are NetBox's site of that name (NETBOX_URL, read
@@ -199,12 +200,11 @@ def fetch(file, path) -> str | None:
 
 
 # What is wrong with an image: no such file, no sha256, a sha256 that doesn't match; () when nothing
-@lru_cache(maxsize=None)
 def image_problems(file, sha256) -> tuple[str, ...]:
     """A URL isn't checked here: the BMC fetches it itself, so nothing compares what it gets with the catalog's sha256;
     only the URL pointing at the store's approved copy, which never changes, and the BMC's own checks guard it. With a
-    site cache, the image is fetched first, once; a copy whose sha256 doesn't match is deleted, so the next run fetches
-    it again."""
+    site cache, the image is fetched first, once; a copy whose sha256 doesn't match is deleted, so the next check
+    fetches it again, as it does after a fetch that failed. The push hashes what it sends again (start_update)."""
     path = image_path(file)
     if path is None:
         return ()
@@ -214,11 +214,19 @@ def image_problems(file, sha256) -> tuple[str, ...]:
         return (f"{file}: no such file",)
     if not sha256:
         return (f"{file}: no sha256 in {IMAGES.name}",)
-    if sha256_of(path) == sha256.lower():
+    stat = path.stat()
+    if file_sha256(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ino) == sha256.lower():
         return ()
     if IMAGE_CACHE:
         path.unlink()
     return (f"{file}: sha256 doesn't match {IMAGES.name}",)
+
+
+# A file's sha256, hashed once per version of the file, as pre-flight checks the same image for every host: a file
+# replaced or written again is hashed again
+@lru_cache(maxsize=64)
+def file_sha256(path, size, mtime_ns, inode) -> str | None:
+    return sha256_of(path)
 
 
 # A file's sha256, None when there is no such file
@@ -745,7 +753,7 @@ def save_event(state, event=None) -> None:
                         RETRY_AFTER)
 
 
-# ---- Run: steps 2 to 6 on one host; workflows.py runs them wave by wave ----
+# ---- Run: steps 2 to 6 on one host, each step a function; workflows.py's HostUpdate runs them in order ----
 
 # One event of a host's steps: before an action its intent, after it its result
 def event(host, step, state, **detail) -> dict:
@@ -801,6 +809,10 @@ def start_update(tunnel, found, component, image, cut=None) -> tuple[tuple, str 
     params = {**({"Targets": targets} if targets else {}), "@Redfish.OperationApplyTime": apply_time(found)}
     if how.get("method") == "push":
         with open(image_path(file), "rb") as f:
+            # what is sent is what is checked: the open file, hashed just before, whatever pre-flight found hours ago
+            if hashlib.file_digest(f, "sha256").hexdigest() != str(image.get("sha256") or "").lower():
+                return (None, None), f"{file}: sha256 doesn't match {IMAGES.name} at the push: nothing sent"
+            f.seek(0)
             # urllib3 applies the first timeout while it sends the body, so it has to cover the whole upload
             status, headers, body = send(tunnel, "POST", how["uri"], timeout=(900, 900), files={
                 "UpdateParameters": (None, json.dumps(params), "application/json"),
@@ -903,32 +915,48 @@ def wait_host(server, uri, timeout, before) -> tuple[bool, str]:
     return False, seen
 
 
-# Step 4: reset what activates the new firmware, then wait until it's back; (ok, detail)
-def reset(server, found, kind, uri, restarted, timeout) -> tuple[bool, str]:
-    """restarted: the BMC already restarted by itself during the update (apply time Immediate); only wait for it."""
-    if kind == "none":
-        return True, "no reset needed: ResetRequiredOnUpdate false"
-    if not restarted:
-        rtype = reset_type(found, kind, uri) if uri else None
-        target = obj(obj(obj(found.get(uri)).get("Actions")).get(f"#{kind}.Reset")).get("target")
-        if not (rtype and target):
-            return False, f"no {kind}.Reset to activate the firmware with"
+# Step 4: the reset that activates the new firmware, as the update's read found it (act: kind, uri, type, action),
+# recorded: nothing to send when nothing needs one, or the BMC restarted within its update (apply time Immediate).
+# (sent or not needed, what was sent or why not)
+def send_reset(server, act, restarted, policy, rec, phase) -> tuple[bool, str]:
+    host, kind, uri, fault = server["host"], act["kind"], act["uri"], policy.get("fault")
+    rec(host, f"{phase}reset", "start", action=f"#{kind}.Reset" if kind != "none" else None, resource=uri,
+        reset_type=act["type"], restarted=restarted,
+        **({"fault": f"{fault}: {FAULTS[fault]}"} if fault == "no-return" else {}))
+    if kind == "none" or restarted:
+        return True, "-"
+    rtype, detail = act["type"], f"no {kind}.Reset to activate the firmware with"
+    if rtype and act["action"]:
         link_ = tunnel(server)
         location = login(link_)
         # a system the update left off (a BMC that flashes the BIOS with the host powered off) is powered on, not
         # restarted: a restart of a system that is off is refused
         if kind != "Manager" and obj(send(link_, "GET", uri)[2]).get("PowerState") == "Off":
             rtype = "On"
-        status, _, body = send(link_, "POST", target, json={"ResetType": rtype})
+        status, _, body = send(link_, "POST", act["action"], json={"ResetType": rtype})
         if kind != "Manager" and location:
             logout(link_, location)
-        if status not in (200, 202, 204):
-            return False, f"{kind}.Reset {rtype}: {error_text(status, body)}"
-    if kind == "Manager":
+        if status in (200, 202, 204):
+            return True, f"{kind}.Reset {rtype}"
+        detail = f"{kind}.Reset {rtype}: {error_text(status, body)}"
+    rec(host, f"{phase}reset", "failed", detail=detail)
+    return False, detail
+
+
+# Step 4's wait until what was reset is back, recorded: the BMC answering again, or the system On and booted past
+# where it was before (act's boot). Reads only, so it may run again. (back, detail)
+def wait_reset(server, act, sent, restarted, policy, rec, phase) -> tuple[bool, str]:
+    timeout = 45 if policy.get("fault") == "no-return" else policy["reset_timeout"]
+    if act["kind"] == "none":
+        back, detail = True, "no reset needed: ResetRequiredOnUpdate false"
+    elif act["kind"] == "Manager":
         back, seconds = wait_back(server, timeout)
-        return back, (f"BMC back after {seconds:.0f}s" if back else f"BMC not back after {timeout}s")
-    back, seen = wait_host(server, uri, timeout, obj(found.get(uri)))
-    return back, (f"{kind}.Reset {rtype}: {seen}" if not restarted else seen)
+        detail = f"BMC back after {seconds:.0f}s" if back else f"BMC not back after {timeout}s"
+    else:
+        back, seen = wait_host(server, act["uri"], timeout, act["boot"])
+        detail = seen if restarted else f"{sent}: {seen}"
+    rec(server["host"], f"{phase}reset", "done" if back else "failed", detail=detail)
+    return back, detail
 
 
 # The state post-checks compare against: running version, the health of every system and manager, open jobs
@@ -989,10 +1017,20 @@ def evidence(found, component) -> str:
     return "self-reported"
 
 
-# Steps 3 to 5 for one image: update, reset, post-check; (passed, activated, what happened), each step recorded
-def apply(server, found, key, image, want, before, policy, rec, phase) -> tuple[bool, bool, str]:
-    """activated: the reset ran, so the firmware running may have changed and a failure then needs a rollback."""
-    host, component = server["host"], resolve(found, key)
+# Step 3 for one image, the update's or the rollback's (phase), recorded: the BMC read again, the image handed over at
+# its apply time, its Task followed to its end, StartUpdate when the image waits staged. {"state": how the Task ended
+# (Completed; gone: the BMC restarted within it) or why it didn't, "message", "activation": what the reset needs}
+def push_update(server, key, image, want, identity, policy, rec, phase) -> dict:
+    """identity: the BMC pre-flight read; another one answering at the address gets nothing."""
+    host = server["host"]
+    found, _ = read_host(server, tunnel(server))
+    error = found.get(ROOT, {}).get("error")
+    if not error and identity_of(found) != identity:
+        error = f"not the BMC pre-flight read: {identity_of(found)}, read {identity}"
+    if error:  # nothing sent: the firmware from before still runs
+        rec(host, f"{phase}update", "failed", detail=error)
+        return {"state": "failed", "message": error}
+    component = resolve(found, key)
     kind, target = activation(found, component)
     link_ = tunnel(server)
     location = login(link_)
@@ -1020,22 +1058,22 @@ def apply(server, found, key, image, want, before, policy, rec, phase) -> tuple[
     rec(host, f"{phase}update", state, detail=message, task=task, **{"start_update": started} if started else {})
     if location and state != "gone":
         logout(link_, location)
-    if state not in ("Completed", "gone"):
-        return False, False, f"{phase}update {state}: {message}"
-    rec(host, f"{phase}reset", "start", action=f"#{kind}.Reset" if kind != "none" else None, resource=target,
-        reset_type=reset_type(found, kind, target) if target else None, restarted=state == "gone",
-        **noted("no-return"))
-    ok, detail = reset(server, found, kind, target, state == "gone",
-                       45 if fault == "no-return" else policy["reset_timeout"])
-    rec(host, f"{phase}reset", "done" if ok else "failed", detail=detail)
-    if not ok:
-        return False, True, f"{phase}reset: {detail}"
+    doc = obj(found.get(target)) if target else {}  # what is reset, as it was before: a system's boot to wait past
+    return {"state": state, "message": message,
+            "activation": {"kind": kind, "uri": target, "type": reset_type(found, kind, target) if target else None,
+                           "action": obj(obj(doc.get("Actions")).get(f"#{kind}.Reset")).get("target"),
+                           "boot": {k: doc.get(k) for k in ("PowerState", "BootProgress")}}}
+
+
+# Step 5, on a fresh live read, recorded; (passed, what happened)
+def post_flight(server, key, want, before, policy, rec, phase) -> tuple[bool, str]:
     passed, checks, running = post_check(server, key, want, before)
-    if fault == "unhealthy" and not phase:
-        checks, passed = [*checks, {"check": "injected fault", "ok": False, "detail": FAULTS[fault]}], False
-    rec(host, f"{phase}post-check", "passed" if passed else "failed", checks=checks, running=running, target=want)
+    if policy.get("fault") == "unhealthy" and not phase:
+        checks, passed = [*checks, {"check": "injected fault", "ok": False, "detail": FAULTS["unhealthy"]}], False
+    rec(server["host"], f"{phase}post-check", "passed" if passed else "failed", checks=checks, running=running,
+        target=want)
     failed = "; ".join(f"{c['check']}: {c['detail']}" for c in checks if not c["ok"])
-    return passed, True, f"{phase}post-check " + ("passed" if passed else f"failed ({failed})")
+    return passed, f"{phase}post-check " + ("passed" if passed else f"failed ({failed})")
 
 
 # Step 2 and the undrain of step 6: take a host out of the scheduler or give it back; (ok, output)
@@ -1053,13 +1091,12 @@ def scheduler(command, server) -> tuple[bool, str]:
     return p.returncode == 0, (p.stdout + p.stderr).strip()[-300:] or f"exit {p.returncode}"
 
 
-# One host through steps 2 to 6, read and pre-flighted again first; its outcome for the run table
-def run_host(server, key, baselines, policy, rec) -> dict:
-    """A drain only when the reset touches the host (a system or chassis reset). A failure before the reset leaves
-    the old firmware running: undrain. After it: roll back by reinstalling the version that ran before, check again,
-    undrain. A failed rollback, or no way to roll back, leaves the host drained for a person: needs_attention, as does
-    an undrain that failed."""
-    host, started = server["host"], time.monotonic()
+# Step 1 again, just before the host's turn, on a live read: its pre-flight, recorded, and what its next steps need,
+# small enough to travel through Temporal: the verdict, the versions, its state before, whether it needs a drain (a
+# reset that restarts the host: a system or chassis; recorded as skipped when not), the image to install, and the image
+# that takes it back (none without a way back)
+def preflight_host(server, key, baselines, policy, rec) -> dict:
+    host = server["host"]
     found, _ = read_host(server, tunnel(server))
     r = check(found, baselines, key, policy)
     planned = policy.get("identities", {}).get(host)
@@ -1069,50 +1106,36 @@ def run_host(server, key, baselines, policy, rec) -> dict:
                                                                            "detail": detail}])
     rec(host, "pre-flight", r["verdict"], checks=r["checks"], reasons=r["reasons"], running=r["running"],
         target=r["want"], identity=r.get("identity"))
-    out = {"host": host, "from": text(r["running"]), "now": text(r["running"])}
+    out = {"verdict": r["verdict"], "reasons": r["reasons"], "from": text(r["running"])}
     if r["verdict"] != "go":
-        return {**out, "state": "skipped" if r["verdict"] == "skip" else "blocked", "detail": "; ".join(r["reasons"]),
-                "seconds": time.monotonic() - started}
-    component, want = r["component"], r["want"]
-    before = before_state(found, r["running"])
+        return out
+    component, before = r["component"], before_state(found, r["running"])
     drain = activation(found, component)[0] in ("ComputerSystem", "Chassis")
-    if drain:
-        rec(host, "drain", "start", command=policy["drain"])
-        ok, output = scheduler(policy["drain"], server)
-        rec(host, "drain", "done" if ok else "failed", detail=output)
-        if not ok:
-            return {**out, "state": "failed", "detail": f"drain: {output}", "seconds": time.monotonic() - started}
-    else:
+    if not drain:
         rec(host, "drain", "skipped", detail="not needed: the reset leaves the host running")
-    policy = {**policy, "fault": policy["faults"].get(host) or policy["faults"].get("*")}
-    image = image_for(policy["images"], found, r["model"], component,
-                      before["version"] if policy["fault"] == "silent-fail" else want)
-    passed, activated, detail = apply(server, found, key, image, want, before, policy, rec, "")
-    state = "updated" if passed else "failed"
-    if not passed and activated:
-        back = image_for(policy["images"], found, r["model"], component, before["version"])
-        if not r["rollback"].startswith("reinstall") or not back:
-            state, detail = "needs_attention", f"{detail}; no rollback: the update went on by --accept-no-rollback"
-        else:
-            rec(host, "rollback", "start", to=before["version"], reason=detail)
-            fresh, _ = read_host(server, tunnel(server))
-            rolled, _, how = apply(server, found if "error" in fresh.get(ROOT, {}) else fresh, key, back,
-                                   before["version"], before, policy, rec, "rollback ")
-            rec(host, "rollback", "done" if rolled else "failed", verified=rolled, detail=how)
-            state, detail = ("rolled_back" if rolled else "needs_attention"), f"{detail}; {how}"
-    if drain and state != "needs_attention":
-        rec(host, "undrain", "start", command=policy["undrain"])
-        ok, output = scheduler(policy["undrain"], server)
-        rec(host, "undrain", "done" if ok else "failed", detail=output)
-        if not ok:  # the firmware may be fine, but the host isn't back in service
-            state, detail = "needs_attention", f"{detail}; undrain failed: {output}"
-    else:
-        rec(host, "undrain", "skipped", detail="kept drained for a person" if drain else "nothing was drained")
+    # lambda version: its image in the catalog, for this host's model and component
+    image = lambda version: image_for(policy["images"], found, r["model"], component, version)
+    return {**out, "want": r["want"], "before": before, "drain": drain, "identity": r.get("identity"),
+            "image": image(before["version"] if policy.get("fault") == "silent-fail" else r["want"]),
+            "back": image(before["version"]) if r["rollback"].startswith("reinstall") else None}
+
+
+# Step 2's drain or step 6's undrain (which), policy.yaml's command, recorded; (done, its output)
+def drain_host(server, which, policy, rec) -> tuple[bool, str]:
+    rec(server["host"], which, "start", command=policy[which])
+    ok, output = scheduler(policy[which], server)
+    rec(server["host"], which, "done" if ok else "failed", detail=output)
+    return ok, output
+
+
+# A host's end, recorded: the version it runs now, read again. Its outcome for the wave's gate and soak
+def end_host(server, key, state, detail, pre, rec) -> dict:
     now, _ = read_host(server, tunnel(server))
     running = firmware(now).get(resolve(now, key), (None, ""))[0] if "error" not in now.get(ROOT, {}) else None
-    rec(host, "done", state, detail=detail, running=running, target=want, before=before["version"])
-    return {**out, "state": state, "now": text(running), "detail": detail, "seconds": time.monotonic() - started,
-            "server": server, "before": before, "target": want}
+    rec(server["host"], "done", state, detail=detail, running=running, target=pre["want"],
+        before=pre["before"]["version"])
+    return {"host": server["host"], "state": state, "from": pre["from"], "now": text(running), "detail": detail,
+            "target": pre["want"], "before": pre["before"]}
 
 
 # What run would do on a host that passes, for the dry run: one row of the actions table
@@ -1561,23 +1584,6 @@ def subscribe(receiver, remove=False) -> list[tuple[str, str, str]]:
             rows.append((server["host"], *subscription(t, f"{receiver}/events/{server['host']}",
                                                        {"Authorization": f"Basic {token}"}, remove)))
     return rows
-
-
-# Each component whose baseline some of the site's hosts don't run, from the collect's snapshots: {component: [hosts]},
-# the BMC first, then the BIOS, then the rest, as a rollout goes. Only what Redfish can update: an in-band component is
-# never a pipeline's. What a drift pipeline is planned for; its pre-flight then says go, skip or block per host
-def drift(snaps, baselines) -> dict[str, list[str]]:
-    behind = {}
-    for snap in snaps:
-        found = snap["resources"]
-        if "error" in found.get(ROOT, {}):
-            continue
-        model, running, targets = " ".join(identity(found)), firmware(found), update_targets(found)
-        for component, want in host_baseline(baselines.get(model) or {}, software_ids(found)).items():
-            if component in targets and running.get(component, (None,))[0] not in (None, want):
-                behind.setdefault(component, []).append(snap["host"])
-    order = {"Manager (BMC)": 0, "System BIOS": 1}
-    return dict(sorted(behind.items(), key=lambda kv: (order.get(kv[0], 2), kv[0])))
 
 
 # Step 1's options, shared by temporal_client_cli.py's plan and start

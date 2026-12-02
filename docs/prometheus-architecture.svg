@@ -1,0 +1,96 @@
+<svg viewBox="0 0 900 530" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The metrics path, the same at each site, lab and prod. In the site: the collect worker (worker.py read), a Temporal worker and the only reader of the BMCs, reads every BMC over Redfish every 5 minutes and serves each BMC's last read as redfish_* metrics with prometheus_client (lab port 9101, prod 9102); a host not read for 3 collects drops out, so its old readings never look current. The rollout worker (worker.py rollout) serves the Temporal SDK's metrics, temporal_*, and rollout_host_updating{host}, set through Temporal's metric meter while a host's update steps run (lab port 9301, prod 9302). The site's Prometheus agent (prometheus --agent, lab port 9201, prod 9202) scrapes both every 10 seconds, adds the site label, and pushes the samples out to the control plane's Prometheus by remote write, so the control plane never connects into a site; its write-ahead log keeps the samples while the control plane is unreachable. In the control plane: Prometheus on 127.0.0.1:9090 takes the remote writes, scrapes the Temporal server's own metrics (port 9233) every 10 seconds, and keeps every sample 30 days. Grafana queries it with PromQL: the Fleet and Host dashboards read redfish_*, the Pipeline dashboard temporal_*, rollout_host_updating and redfish_up.">
+  <style>
+    .pm text { font-family: var(--mono, monospace); }
+    .pm .bg { fill: var(--bg-deep, #050708); }
+    .pm .box { fill: var(--surface, #0d1417); stroke: var(--line, #2a3538); }
+    .pm .name { fill: var(--fg, #e6f7fa); font-size: 15px; font-weight: 600; }
+    .pm .sub { fill: var(--dim, #6f8f97); font-size: 12px; }
+    .pm .metric { fill: #ff8fb0; font-size: 12px; }
+    .pm .band { fill: var(--teal, #00ffc8); font-size: 11px; letter-spacing: .14em; }
+    .pm .note { fill: var(--dim, #6f8f97); font-size: 12px; }
+    .pm .cut { fill: none; stroke-width: 1; stroke-dasharray: 5 5; }
+    /* where a section runs, as in lab-solution-architecture.svg: blue the control plane, amber each site */
+    .pm .cut.ctl { stroke: #476da2; }
+    .pm .cut.site { stroke: #9e743c; }
+    .pm .edge { fill: none; stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .pm .elabel { fill: var(--fg, #e6f7fa); font-size: 12px; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
+    .pm .g-rf { stroke: #ffb454; } .pm .bar.g-rf { fill: #ffb454; stroke: none; }
+    /* Temporal, its server and its workers, in the colour lab-solution-architecture.svg gives it */
+    .pm .bar.g-tmp { fill: #b48cff; stroke: none; }
+    .pm .g-obs { stroke: #ff5c8a; } .pm .bar.g-obs { fill: #ff5c8a; stroke: none; }
+    @keyframes pm-flow { to { stroke-dashoffset: -18; } }
+    .pm .edge { animation: pm-flow 1.2s linear infinite; }
+    @media (prefers-reduced-motion: reduce) { .pm .edge { animation: none; } }
+  </style>
+  <defs>
+    <marker id="pm-rf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ffb454"/></marker>
+    <marker id="pm-obs" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ff5c8a"/></marker>
+  </defs>
+  <g class="pm">
+    <rect class="bg" x="0" y="0" width="900" height="530" rx="12"/>
+
+    <text class="band" x="20" y="22">EACH SITE · LAB AND PROD</text>
+    <rect class="cut site" x="20" y="30" width="520" height="360" rx="10"/>
+    <text class="band" x="560" y="22">CONTROL PLANE</text>
+    <rect class="cut ctl" x="560" y="30" width="320" height="360" rx="10"/>
+
+    <!-- the site: the BMCs, read by the collect worker; the two workers' /metrics, scraped by the agent -->
+    <rect class="box" x="40" y="50" width="230" height="46" rx="8"/><rect class="bar g-rf" x="40" y="58" width="3" height="30" rx="1.5"/>
+    <text class="name" x="155" y="78" text-anchor="middle">BMCs</text>
+    <path class="edge g-rf" d="M155 96V132" marker-end="url(#pm-rf)"/>
+    <text class="elabel" x="163" y="119">Redfish · every 5 min</text>
+
+    <rect class="box" x="40" y="136" width="230" height="88" rx="8"/><rect class="bar g-tmp" x="40" y="144" width="3" height="72" rx="1.5"/>
+    <text class="name" x="155" y="158" text-anchor="middle">Collect worker</text>
+    <text class="sub" x="155" y="176" text-anchor="middle">Temporal worker</text>
+    <text class="metric" x="155" y="198" text-anchor="middle">redfish_*</text>
+    <text class="sub" x="155" y="214" text-anchor="middle">each BMC's last read</text>
+
+    <rect class="box" x="40" y="262" width="230" height="88" rx="8"/><rect class="bar g-tmp" x="40" y="270" width="3" height="72" rx="1.5"/>
+    <text class="name" x="155" y="284" text-anchor="middle">Rollout worker</text>
+    <text class="sub" x="155" y="302" text-anchor="middle">Temporal worker</text>
+    <text class="metric" x="155" y="324" text-anchor="middle">temporal_* · SDK</text>
+    <text class="metric" x="155" y="340" text-anchor="middle">rollout_host_updating</text>
+
+    <rect class="box" x="320" y="196" width="180" height="78" rx="8"/><rect class="bar g-obs" x="320" y="204" width="3" height="62" rx="1.5"/>
+    <text class="name" x="410" y="220" text-anchor="middle">Prometheus agent</text>
+    <text class="sub" x="410" y="240" text-anchor="middle">scrapes every 10 s</text>
+    <text class="sub" x="410" y="256" text-anchor="middle">adds the site label</text>
+
+    <!-- pull inside the site: the agent scrapes; the arrows run the way the samples go -->
+    <path class="edge g-obs" d="M270 180H295V222H316" marker-end="url(#pm-obs)"/>
+    <path class="edge g-obs" d="M270 306H295V248H316" marker-end="url(#pm-obs)"/>
+    <text class="elabel" x="303" y="176">GET /metrics</text>
+
+    <!-- push across: the only way out of the site -->
+    <path class="edge g-obs" d="M500 235H596" marker-end="url(#pm-obs)"/>
+    <text class="elabel" x="548" y="228" text-anchor="middle">remote write</text>
+    <text class="elabel" x="548" y="252" text-anchor="middle">out only</text>
+
+    <!-- the control plane -->
+    <rect class="box" x="600" y="50" width="260" height="60" rx="8"/><rect class="bar g-tmp" x="600" y="58" width="3" height="44" rx="1.5"/>
+    <text class="name" x="730" y="74" text-anchor="middle">Temporal server</text>
+    <text class="sub" x="730" y="92" text-anchor="middle">its own metrics</text>
+    <path class="edge g-obs" d="M730 110V192" marker-end="url(#pm-obs)"/>
+    <text class="elabel" x="738" y="156">GET /metrics</text>
+
+    <rect class="box" x="600" y="196" width="260" height="78" rx="8"/><rect class="bar g-obs" x="600" y="204" width="3" height="62" rx="1.5"/>
+    <text class="name" x="730" y="220" text-anchor="middle">Prometheus</text>
+    <text class="sub" x="730" y="240" text-anchor="middle">remote-write receiver</text>
+    <text class="sub" x="730" y="256" text-anchor="middle">keeps 30 days</text>
+    <path class="edge g-obs" d="M730 274V296" marker-end="url(#pm-obs)"/>
+    <text class="elabel" x="738" y="290">PromQL</text>
+
+    <rect class="box" x="600" y="300" width="260" height="72" rx="8"/><rect class="bar g-obs" x="600" y="308" width="3" height="56" rx="1.5"/>
+    <text class="name" x="730" y="322" text-anchor="middle">Grafana</text>
+    <text class="sub" x="730" y="342" text-anchor="middle">Fleet, Host: <tspan class="metric">redfish_*</tspan></text>
+    <text class="sub" x="730" y="360" text-anchor="middle">Pipeline: <tspan class="metric">temporal_*</tspan></text>
+
+    <!-- why an agent per site -->
+    <text class="band" x="20" y="422">WHY AN AGENT PER SITE</text>
+    <text class="note" x="20" y="446">Both workers' /metrics only answer a scrape, and a site only connects out: the agent pulls inside</text>
+    <text class="note" x="20" y="464">the site and pushes across. Its write-ahead log keeps the samples while the control plane is down.</text>
+    <text class="note" x="20" y="488">A host not read for 3 collects drops out of /metrics, so its old readings never look current.</text>
+    <text class="note" x="20" y="512">Prod: the rollout worker runs only for a change window, so its target is down the rest of the time.</text>
+  </g>
+</svg>

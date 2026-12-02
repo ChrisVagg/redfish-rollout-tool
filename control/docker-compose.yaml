@@ -126,7 +126,8 @@ services:
     stop_grace_period: 1h
     user: "${INGEST_USER:?}"
     working_dir: "${REPO_DIR:?}"
-    environment: [TEMPORAL_PROFILE=control, SITE=lab, HOME=/tmp, REPO_DIR, INGEST_USER]
+    # BUILD, make's: recreated when its code changed (constants.BUILD), as the sites' workers
+    environment: [TEMPORAL_PROFILE=control, SITE=lab, HOME=/tmp, REPO_DIR, INGEST_USER, BUILD]
     volumes: ["${REPO_DIR}:${REPO_DIR}", "/var/run/docker.sock:/var/run/docker.sock"]
     depends_on: {temporal: {condition: service_healthy}}
 

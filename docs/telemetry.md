@@ -9,8 +9,10 @@ How the lab and the production fleet are read: the collect, what it takes from e
 | Prometheus | the collect worker and the rollout worker, through the site's agent; Temporal | every reading and threshold, health, firmware versions, links, BMCs answering; `rollout_host_updating{host}`, 1 while a host's update runs; Temporal's own metrics | 30 days |
 | Loki | the rollout worker; the collect worker; Vector | every rollout event, with its detail; each BMC's `LogService` entries; the lab BMCs' pushed events | 30 days |
 | PostgreSQL, the state database | the rollout worker | `plans`, each pipeline's; `events`, append-only, the record its report is made from; `host_locks`; the views `host_state` (each host's latest state), `pipeline_hosts` (every planned host's state) and `pipeline_results` (how each pipeline stands) | until deleted |
-| Temporal | its server | where each pipeline's workflow is: its stage, timers, approvals, a cancel; each host's activity with its outcome; each collect's run, a summary per host, never a crawl | 30 days after it closes |
+| Temporal | its server | where each pipeline's workflow is: its stage, timers, approvals, a cancel; each host's update workflow, its steps and their outcomes; each collect's run, a summary per host, never a crawl | 30 days after it closes; a collect, in its own namespace, 12 hours |
 | `<site>/snapshots/`, `<site>/reports/` | the collect worker | each host's latest crawl and the one before it, for `make diff`; the views as JSON and HTML | the latest two |
+
+![Metrics: each site's agent scrapes the collect worker's BMC metrics and the rollout worker's Temporal SDK metrics and remote-writes them to the control plane's Prometheus, which also scrapes the Temporal server](prometheus-architecture.svg)
 
 ## What each path takes from the BMC
 
@@ -42,7 +44,7 @@ reads stay too, for what a lost delivery misses. Detail: [BMC events, pushed](#b
 The collect is the only reader of a site's BMCs: a Temporal workflow on a schedule, `collect-<site>`, every 5
 minutes (`COLLECT_INTERVAL`) and once as its worker starts. Each site's collect worker (`worker.py read`,
 the poller's read-only NetBox account) keeps the schedule as its code says and runs it: NetBox's hosts, then each host
-read whole, an activity each, all at once, then the views into `<site>/reports/` as JSON and HTML. A host's read is the
+read whole, an activity each, up to 500 at once, then the views into `<site>/reports/` as JSON and HTML. A host's read is the
 crawl of its whole Redfish tree (every link but logs, sessions, accounts, certificates and registries) over one session
 kept across reads, as an iLO logs every login. It becomes the host's metrics, which the worker serves on `:9101` (lab)
 and `:9102` (prod) `/metrics` for the site's Prometheus agent, its snapshot file for the views and `make diff`, and its

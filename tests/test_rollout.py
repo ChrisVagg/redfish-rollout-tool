@@ -18,7 +18,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import temporalio.workflow
 from prometheus_client import CollectorRegistry, generate_latest
 
 ROOT = Path(__file__).resolve().parent.parent  # the repository, where the tools under test are
@@ -170,7 +169,24 @@ def test_image_cache():
         assert rollout.image_problems("bmc/tampered.tar", sha) == (
             "bmc/tampered.tar: sha256 doesn't match images.yaml",)
         assert not (spool / "bmc" / "tampered.tar").exists()  # deleted: the next run fetches it again
+        # a copy replaced after its check is hashed again, and fetched again
+        (spool / "bmc" / "1755.tar").write_bytes(b"replaced firmware")
+        assert rollout.image_problems("bmc/1755.tar", sha) == ("bmc/1755.tar: sha256 doesn't match images.yaml",)
+        assert rollout.image_problems("bmc/1755.tar", sha) == ()
+    # the cache down a moment: the next check fetches again, it doesn't remember the failure
+    with patch.object(rollout, "IMAGE_CACHE", "http://127.0.0.1:1"), patch.object(rollout, "SPOOL", spool):
+        assert rollout.image_problems("bmc/1756.tar", sha)[0].startswith("bmc/1756.tar: not fetched")
+    (store / "bmc" / "1756.tar").write_bytes(b"firmware")
+    with patch.object(rollout, "IMAGE_CACHE", url), patch.object(rollout, "SPOOL", spool):
+        assert rollout.image_problems("bmc/1756.tar", sha) == ()
     cache.shutdown()
+    # the push sends what it hashed just before: an image changed since pre-flight is refused, nothing sent
+    sent, pushed = [], image("pushed.tar")
+    with patch.object(rollout, "send", lambda *a, **k: sent.append(a[2]) or (202, {"Location": TASK}, {})):
+        assert rollout.start_update(None, lab(), BMC, pushed) == ((TASK, None), None) and len(sent) == 1
+        Path(pushed["file"]).write_bytes(b"firmwarX")
+        assert rollout.start_update(None, lab(), BMC, pushed)[1].endswith("at the push: nothing sent"), sent
+    assert len(sent) == 1, sent
 
 
 # The ingest's checks, run in a copy of the repo's layout that pins a key made here: verify-fw-package.sh, the sandbox's
@@ -350,38 +366,113 @@ def test_attestation():
     assert poller.capabilities(("-", "-"), [snap])[-1] == "SPDM 2 · TPM 1"
 
 
-# One host through the update, the network replaced: first and rollback are what the update and the rollback's
-# reinstall end with, (passed, activated: the reset ran, detail). (state, the images installed, the steps recorded)
-def run_host(first, rollback=None, images=None, **policy) -> tuple[str, list, list]:
-    installed, steps, results = [], [], [first, rollback]
+# One host's update (workflows.HostUpdate) in Temporal's time-skipping test server, each step replaced: pre over a
+# pre-flight that says go; each step ends as its list says, call after call, its last again (an exception: the step's
+# worker was lost). (its outcome, the images installed: (phase, file, version), the steps run, the events it decided)
+def host_update(pre=None, **ends) -> tuple[dict, list, list, list] | str:
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    installed, ran, notes = [], [], []
+    ends = {"drain": [(True, "drained")], "undrain": [(True, "given back")], "update": ["Completed"],
+            "wait": [(True, "BMC back")], "post": [(True, "post-check passed")], **ends}
+    pre = {"verdict": "go", "reasons": [], "from": RUNNING, "want": TARGET, "identity": {"model": MODEL},
+           "before": {"version": RUNNING, "jobs": [], "health": {}}, "drain": False,
+           "image": {"file": "1755.tar"}, "back": {"file": "1754.tar"}, **(pre or {})}
 
-    def apply(server, found, key, image, want, before, policy, rec, phase) -> tuple:
-        installed.append((phase, Path(image["file"]).name, want))
-        return results.pop(0)
-    policy = {"allow_downgrade": True, "accept_no_rollback": False, "images": images or catalog(), "faults": {},
-              "drain": None, "undrain": None, **policy}
-    with (patch.object(rollout, "read_host", lambda server, link: (lab(), 0.0)),
-          patch.object(rollout, "tunnel", lambda server: None), patch.object(rollout, "apply", apply)):
-        out = rollout.run_host({"host": "127.0.0.1:2441"}, BMC, {MODEL: {BMC: TARGET}}, policy,
-                               lambda host, step, state, **detail: steps.append((step, state)))
-    return out["state"], installed, steps
+    def end(step):  # what the step ends with, this time
+        ran.append(step)
+        value = ends[step].pop(0) if len(ends[step]) > 1 else ends[step][0]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    @activity.defn(name="host_preflight")
+    def preflight_(job):
+        ran.append("preflight")
+        return pre
+
+    @activity.defn(name="host_drain")
+    def drain(job, which):
+        return end(which)
+
+    @activity.defn(name="host_update")
+    def update(job, image, want, identity, phase):
+        installed.append((phase, image["file"], want))
+        return {"state": end("update"), "message": "-", "activation": {"kind": "Manager", "uri": MGR}}
+
+    @activity.defn(name="host_reset")
+    def reset(job, act, restarted, phase):
+        ran.append("reset")
+        return True, "Manager.Reset GracefulRestart"
+
+    @activity.defn(name="host_wait")
+    def wait(job, act, sent, restarted, phase):
+        return end("wait")
+
+    @activity.defn(name="host_post_check")
+    def post(job, want, before, phase):
+        return end("post")
+
+    @activity.defn(name="host_done")
+    def done(job, state, detail, pre):
+        return {"host": job["host"], "state": state, "detail": detail}
+
+    @activity.defn(name="record")
+    def record(event):
+        notes.append((event["step"], event["state"]))
+
+    async def main():
+        try:
+            env = await WorkflowEnvironment.start_time_skipping()
+        except Exception as e:  # its download failed: offline
+            return f"no Temporal test server: {e}"
+        async with env:
+            with ThreadPoolExecutor(4) as pool:
+                async with Worker(env.client, task_queue="site", workflows=[workflows.HostUpdate],
+                                  activities=[preflight_, drain, update, reset, wait, post, done, record],
+                                  activity_executor=pool):
+                    job = {"pipeline": "p", "stage": "canary", "wave": "canary", "host": "h", "fault": None,
+                           "reset_timeout": 900}
+                    return await asyncio.wait_for(env.client.execute_workflow(
+                        workflows.HostUpdate.run, job, id=f"host-test-{os.getpid()}-{time.monotonic_ns()}",
+                        task_queue="site"), 60)
+    out = asyncio.run(main())
+    return out if isinstance(out, str) else (out, installed, ran, notes)
 
 
-def test_run_host():
-    # Passed: updated. A BMC reset leaves the host running, so nothing was drained
-    state, installed, steps = run_host((True, True, "post-check passed"))
-    assert (state, installed) == ("updated", [("", "1755.tar", TARGET)]) and ("drain", "skipped") in steps
-    # Failed before the reset: the old firmware still runs, nothing to roll back
-    state, installed, steps = run_host((False, False, "update Exception: aborted"))
-    assert (state, installed) == ("failed", [("", "1755.tar", TARGET)]) and ("rollback", "start") not in steps
-    # Failed after the reset: reinstall the version that ran before, not the target, and check it again
-    state, installed, _ = run_host((False, True, "post-check failed"), (True, True, "post-check passed"))
-    assert (state, installed) == ("rolled_back", [("", "1755.tar", TARGET), ("rollback ", "1754.tar", RUNNING)])
-    # The rollback fails too, or there was no way back: left for a person
-    assert run_host((False, True, "post-check failed"), (False, True, "post-check failed"))[0] == "needs_attention"
-    state, installed, _ = run_host((False, True, "post-check failed"), images=catalog(**{TARGET: image("1755.tar")}),
-                                   accept_no_rollback=True)
-    assert (state, installed) == ("needs_attention", [("", "1755.tar", TARGET)])
+# One host's steps and what decides between them: updated; failed before the reset, so nothing to roll back; failed
+# after it, so the version from before is reinstalled, not the target, and checked again; a rollback that fails, or no
+# way back, left for a person. A step that writes is never run again: one whose worker was lost leaves the host
+# needs_attention; a step that only reads is tried again, so a worker lost while the BMC reboots fails nothing
+def test_host_update():
+    out = host_update()
+    if isinstance(out, str):
+        return out
+    result, installed, ran, notes = out
+    assert (result["state"], installed) == ("updated", [("", "1755.tar", TARGET)]), (result, installed)
+    assert ("undrain", "skipped") in notes and "drain" not in ran, (notes, ran)
+    result, installed, ran, notes = host_update(update=["Exception"])
+    assert (result["state"], "reset" in ran, ("rollback", "start") in notes) == ("failed", False, False), (result, ran)
+    result, installed, _, notes = host_update(post=[(False, "post-check failed"), (True, "post-check passed")])
+    assert (result["state"], installed) == ("rolled_back", [("", "1755.tar", TARGET),
+                                                           ("rollback ", "1754.tar", RUNNING)]), installed
+    assert ("rollback", "start") in notes and ("rollback", "done") in notes, notes
+    assert host_update(post=[(False, "post-check failed")])[0]["state"] == "needs_attention"
+    result, installed, _, _ = host_update({"back": None}, post=[(False, "post-check failed")])
+    assert (result["state"], installed) == ("needs_attention", [("", "1755.tar", TARGET)]), (result, installed)
+    # the reset couldn't be sent or the BMC isn't back: activated all the same, so rolled back
+    result, installed, _, _ = host_update(wait=[(False, "BMC not back after 900s"), (True, "BMC back")])
+    assert result["state"] == "rolled_back" and len(installed) == 2, (result, installed)
+    # a worker lost: during the update, never run again, left for a person; during the wait, tried again
+    result, installed, ran, _ = host_update(update=[RuntimeError("worker lost"), "Completed"])
+    assert (result["state"], ran.count("update")) == ("needs_attention", 1), (result, ran)
+    assert result["detail"].startswith("host_update didn't end"), result
+    result, _, ran, _ = host_update(wait=[RuntimeError("worker lost"), (True, "BMC back")])
+    assert (result["state"], ran.count("wait")) == ("updated", 2), (result, ran)
+    # pre-flight said no: nothing else runs
+    result, installed, ran, _ = host_update({"verdict": "block", "reasons": ["unhealthy"]})
+    assert (result["state"], installed, ran) == ("blocked", [], ["preflight"]), (result, ran)
 
 
 # A reset that restarts the host needs the scheduler: pre-flight blocks without a drain in policy.yaml. A drain that
@@ -393,14 +484,18 @@ def test_drain():
         verdict, reason = preflight()
         assert verdict == "block" and "restarts the host, and policy.yaml sets no drain" in reason, reason
         assert preflight(drain="true") == ("go", "")
-        state, installed, steps = run_host((True, True, "post-check passed"), drain="false")
-        assert (state, installed, ("drain", "failed") in steps) == ("failed", [], True)
-        state, _, steps = run_host((True, True, "post-check passed"), drain="true", undrain="false")
-        assert (state, ("undrain", "failed") in steps) == ("needs_attention", True)
-        assert run_host((True, True, "post-check passed"), drain="true", undrain="true")[0] == "updated"
     with patch.object(rollout, "SCHEDULER_TIMEOUT", 0.2):
         ok, output = rollout.scheduler("sleep 5", {"host": "h"})
         assert not ok and "timed out" in output, output
+    out = host_update({"drain": True}, drain=[(False, "busy")])
+    if isinstance(out, str):
+        return out
+    result, installed, ran, _ = out
+    assert (result["state"], installed, "undrain" in ran) == ("failed", [], False), (result, ran)
+    result, _, ran, _ = host_update({"drain": True}, undrain=[(False, "refused")])
+    assert (result["state"], ran.count("undrain")) == ("needs_attention", 1), (result, ran)
+    result, _, ran, _ = host_update({"drain": True})
+    assert (result["state"], [s for s in ran if s in ("drain", "undrain")]) == ("updated", ["drain", "undrain"])
 
 
 # A system is back after its reset once it is On and its BootProgress reached OSRunning, or, on a BMC that can't see the
@@ -417,8 +512,8 @@ def test_wait_host():
         read = lambda *a, **k: (200, {}, reads.pop(0) if len(reads) > 1 else reads[0])
         with (patch.object(rollout, "send", read), patch.object(rollout, "tunnel", lambda s: None),
               patch.object(rollout.time, "sleep", lambda s: None)):
-            # restarted: no reset is sent, only the wait runs
-            return rollout.reset({"host": "h"}, {system: before}, "ComputerSystem", system, True, 0.2)[0]
+            return rollout.wait_reset({"host": "h"}, {"kind": "ComputerSystem", "uri": system, "boot": before}, "-",
+                                      True, {"reset_timeout": 0.2}, lambda *a, **k: None, "")[0]
     assert back(before, {"PowerState": "Off"}, boot("SystemHardwareInitializationComplete", "2026-11-05T10:00:00Z"))
     assert not back(before)  # never restarted
     assert not back(boot("MemoryInitializationStarted", "2026-11-05T10:00:00Z"))  # still booting
@@ -435,12 +530,13 @@ def test_wait_host():
             posted.append(kw["json"]["ResetType"])
             return 204, {}, {}
         return 200, {}, {"PowerState": power[0]}
+    found = {system: {**before, "Actions": {"#ComputerSystem.Reset": reset}}}
+    act = {"kind": "ComputerSystem", "uri": system, "type": rollout.reset_type(found, "ComputerSystem", system),
+           "action": reset["target"]}
     with (patch.object(rollout, "send", send), patch.object(rollout, "tunnel", lambda s: None),
-          patch.object(rollout, "login", lambda link: None),
-          patch.object(rollout, "wait_host", lambda *a: (True, "-"))):
+          patch.object(rollout, "login", lambda link: None)):
         for power[0] in ("Off", "On"):
-            assert rollout.reset({"host": "h"}, {system: {**before, "Actions": {"#ComputerSystem.Reset": reset}}},
-                                 "ComputerSystem", system, False, 1)[0]
+            assert rollout.send_reset({"host": "h"}, act, False, {}, lambda *a, **k: None, "")[0]
     assert posted == ["On", "GracefulRestart"], posted
 
 
@@ -471,14 +567,13 @@ def test_apply_time():
                 return 204, {}, {}
             return 202, {"Location": TASK}, {}
         with (patch.object(rollout, "tunnel", lambda s: None), patch.object(rollout, "login", lambda link: None),
+              patch.object(rollout, "read_host", lambda server, link: (found, 0.0)),
               patch.object(rollout, "send", send), patch.object(rollout.time, "sleep", lambda s: None),
-              patch.object(rollout, "TASK_TIMEOUT", 0.2),
-              patch.object(rollout, "reset", lambda *a: sent.append(("reset",)) or (True, "-")),
-              patch.object(rollout, "post_check", lambda *a: (True, [], TARGET))):
-            passed = rollout.apply({"host": "h"}, found, BMC, catalog()[MODEL][BMC][TARGET], TARGET, {},
-                                   {"reset_timeout": 1}, lambda *a, **k: recs.append((a, k)), "")[0]
+              patch.object(rollout, "TASK_TIMEOUT", 0.2)):
+            state = rollout.push_update({"host": "h"}, BMC, catalog()[MODEL][BMC][TARGET], TARGET,
+                                        rollout.identity_of(found), {}, lambda *a, **k: recs.append((a, k)), "")["state"]
         last = [k for a, k in recs if a[1] == "update" and a[2] not in ("start", "task")][-1]
-        return [s for s in sent if s[0] != "GET"], last, passed
+        return [s for s in sent if s[0] != "GET"], last, state == "Completed"
 
     # lambda found: the apply time the exporter publishes for the BMC's firmware
     def published(found) -> str:
@@ -488,19 +583,20 @@ def test_apply_time():
 
     found = lab()
     sent, last, passed = update(found)
-    assert passed and [s[0] for s in sent] == ["POST", "reset"] and "start_update" not in last, (sent, last)
+    assert passed and [s[0] for s in sent] == ["POST"] and "start_update" not in last, (sent, last)
     assert sent[0][2]["@Redfish.OperationApplyTime"] == poller.apply_time(found) == published(found) == "OnReset"
     found["/redfish/v1/UpdateService"].setdefault("Actions", {})["#UpdateService.StartUpdate"] = {"target": start}
     assert poller.apply_time(found) == published(found) == "OnStartUpdateRequest"
-    # the task waits Pending: StartUpdate once, the same task followed to its end, then the reset
+    # the task waits Pending: StartUpdate once, the same task followed to its end; the reset is the next step's
     sent, last, passed = update(found, "waits")
     assert sent[0][2]["@Redfish.OperationApplyTime"] == "OnStartUpdateRequest", sent
-    assert passed and [s[:2] for s in sent[1:]] == [("POST", start), ("reset",)] and last["start_update"] == "started"
+    assert passed and [s[:2] for s in sent[1:]] == [("POST", start)] and last["start_update"] == "started"
     # already started by the BMC or a person: no StartUpdate, which would be refused, so the update goes on to the reset
     sent, last, passed = update(found, "starts")
-    assert passed and [s[0] for s in sent] == ["POST", "reset"], sent
+    assert passed and [s[0] for s in sent] == ["POST"], sent
     assert last["start_update"] == "not needed: the BMC started it", last
-    # refused while Pending: kept following in case it starts another way; still Pending at the timeout: failed, unreset
+    # refused while Pending: kept following in case it starts another way; still Pending at the timeout: not Completed,
+    # so no reset follows
     sent, last, passed = update(found, "refuses")
     assert not passed and [s[:2] for s in sent[1:]] == [("POST", start)], sent
     assert last["start_update"].startswith("refused: HTTP 400") and "StartUpdate refused" in last["detail"], last
@@ -528,11 +624,26 @@ def test_frozen_plan():
     (d / "baseline.yaml").write_text("changed\n")
     (d / "images.yaml").unlink()
     assert rollout.changed_inputs(saved) == [str(d / "baseline.yaml"), str(d / "images.yaml")]
-    approved = rollout.identity_of(lab())
-    assert run_host((True, True, "post-check passed"), identities={"127.0.0.1:2441": approved})[0] == "updated"
-    state, installed, _ = run_host((True, True, "post-check passed"),
-                                   identities={"127.0.0.1:2441": {**approved, "service_uuid": "another BMC"}})
-    assert (state, installed) == ("blocked", [])
+    # the host's own pre-flight: the BMC the plan read goes, with the target's image and the way back's; another one
+    # answering at the address is blocked; and the update reads it again before it sends anything
+    approved, host, steps = rollout.identity_of(lab()), "127.0.0.1:2441", []
+    policy = {"allow_downgrade": True, "accept_no_rollback": False, "images": catalog(), "drain": None}
+    rec = lambda host, step, state, **detail: steps.append((step, state))
+    with (patch.object(rollout, "read_host", lambda server, link: (lab(), 0.0)),
+          patch.object(rollout, "tunnel", lambda server: None)):
+        pre = rollout.preflight_host({"host": host}, BMC, {MODEL: {BMC: TARGET}},
+                                     {**policy, "identities": {host: approved}}, rec)
+        assert pre["verdict"] == "go" and pre["identity"] == approved, pre
+        assert (Path(pre["image"]["file"]).name, Path(pre["back"]["file"]).name) == ("1755.tar", "1754.tar"), pre
+        assert steps == [("pre-flight", "go"), ("drain", "skipped")], steps
+        pre = rollout.preflight_host({"host": host}, BMC, {MODEL: {BMC: TARGET}},
+                                     {**policy, "identities": {host: {**approved, "service_uuid": "another BMC"}}}, rec)
+        assert pre["verdict"] == "block" and "not the BMC the plan approved" in pre["reasons"][0], pre
+        sent = []
+        with patch.object(rollout, "send", lambda *a, **k: sent.append(a) or (202, {}, {})):
+            out = rollout.push_update({"host": host}, BMC, catalog()[MODEL][BMC][TARGET], TARGET,
+                                      {**approved, "serial": "another"}, {}, rec, "")
+        assert out["state"] == "failed" and out["message"].startswith("not the BMC pre-flight read") and not sent
 
 
 # The run side of "only a tag makes a host writable": a stage refuses to start with a planned host that NetBox doesn't
@@ -553,6 +664,32 @@ def test_run_writable():
             assert "not tagged writable in NetBox: 127.0.0.1:2441" in str(e) and e.non_retryable, e
         else:
             raise AssertionError("the stage started with a host NetBox doesn't tag writable")
+
+
+# Outside the lab a catalog file is approved by its commit: a stage refuses a plan made from a file changed since its
+# commit, or one git doesn't track, before any lock. The lab's scenarios plan with catalogs they write themselves
+def test_run_committed():
+    server = {"host": "127.0.0.1:2441", "rack": "r1", "writable": True}
+    plan = {"component": BMC, "inputs": {}, "waves": {"canary": [server["host"]]}, "servers": {server["host"]: server},
+            "rollout": {**rollout.ROLLOUT_DEFAULTS, "file": None}, "verdicts": {server["host"]: {"target": TARGET}},
+            "approvals": {"control/catalog/prod/baseline.yaml": {"commit": "c0ffee", "modified": True},
+                          "control/catalog/prod/images.yaml": None,
+                          "control/catalog/prod/other.yaml": {"commit": "c0ffee", "modified": False}}}
+
+    def reached():
+        raise ConnectionError("reached the state database")
+    with (patch.object(activities, "context", lambda p: {"plan": plan}),
+          patch.object(rollout, "load_servers", lambda: [server]), patch.object(rollout, "connect", reached)):
+        for site, refused in (("prod", True), ("lab", False)):
+            with patch.object(activities, "SITE", Path(site)):
+                try:
+                    activities.begin_stage("pipeline-t", "canary", {"faults": [], "actor": "t"})
+                except activities.ApplicationError as e:
+                    assert refused and str(e).startswith("not committed in git when planned, so not approved: "
+                                                         "control/catalog/prod/baseline.yaml, "
+                                                         "control/catalog/prod/images.yaml."), e
+                except ConnectionError:
+                    assert not refused, f"{site}: an uncommitted catalog reached the locks"
 
 
 # The gate after each wave, the lab's policy: the canary and wave 1 strict, later waves halt over 10% failed.
@@ -615,17 +752,19 @@ def test_host_locks():
         db.execute("DELETE FROM host_locks WHERE pipeline = ANY(%s)", ([a, b],))
 
 
-# The pipeline's workflow (workflows.Rollout) in Temporal's time-skipping test server, every activity replaced: the plan
-# gives waves and the policy over the defaults, a host's update ends as ends(host, attempt) says (an exception: its
-# worker was lost), a soak's check fails the hosts in soured. act(handle, wait) drives it; wait() returns once a stage
-# waits for an approval or the pipeline ended. (what it recorded, the hosts it updated in order, the waves soak-checked)
-# or why it couldn't run
-def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soured=(), refuse=None):
+# The pipeline's workflow (workflows.Rollout) in Temporal's time-skipping test server, each host its real HostUpdate
+# workflow, every activity replaced: the plan gives waves and the policy over the defaults, a host's update ends as
+# ends(host, attempt) says (an exception: its worker was lost during the update), a soak's check fails the hosts in
+# soured. busy: a host whose workflow ID is taken by one that runs (here a pipeline waiting for its approval), as when
+# its own update runs from elsewhere. act(handle, wait) drives it; wait()
+# returns once a stage waits for an approval or the pipeline ended. (what it recorded, the hosts it updated in order,
+# the waves soak-checked) or why it couldn't run
+def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soured=(), refuse=None, busy=None):
     from temporalio import activity
     from temporalio.client import WorkflowExecutionStatus
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Worker
-    recorded, updated, soaked = [], [], []
+    recorded, updated, soaked, outcome = [], [], [], {}
     logging.getLogger("temporalio").setLevel(logging.ERROR)  # not the failures the tests inject
 
     @activity.defn(name="plan_stage")
@@ -638,11 +777,36 @@ def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soure
             raise activities.ApplicationError(refuse, non_retryable=True)
         recorded.append(("-", "run", "start", stage))
 
-    @activity.defn(name="update_host")
-    def update_host(p, stage, wave, host, start):
-        updated.append(host)
-        return {"host": host, "state": ends(host, activity.info().attempt), "target": "2.0",
-                "before": {"version": "1.0"}}
+    @activity.defn(name="host_preflight")
+    def host_preflight(job):
+        return {"verdict": "go", "reasons": [], "from": "1.0", "want": "2.0", "identity": None, "drain": False,
+                "before": {"version": "1.0"}, "image": {"file": "2.0.tar"}, "back": {"file": "1.0.tar"}}
+
+    @activity.defn(name="host_update")
+    def host_update(job, image, want, identity, phase):
+        updated.append(job["host"])
+        outcome[job["host"]] = ends(job["host"], activity.info().attempt)
+        return {"state": "Completed", "message": "-", "activation": {"kind": "Manager", "uri": None}}
+
+    @activity.defn(name="host_reset")
+    def host_reset(job, act, restarted, phase):
+        return True, "Manager.Reset GracefulRestart"
+
+    @activity.defn(name="host_wait")
+    def host_wait(job, act, sent, restarted, phase):
+        return True, "BMC back"
+
+    @activity.defn(name="host_post_check")
+    def host_post_check(job, want, before, phase):
+        return True, "post-check passed"
+
+    @activity.defn(name="host_done")  # how ends() said the host ended, unless the workflow decided otherwise
+    def host_done(job, state, detail, pre):
+        state = outcome.get(job["host"], state) if state == "updated" else state
+        if isinstance(state, Exception):  # its end can't be recorded: the host's workflow fails
+            raise state
+        recorded.append((job["host"], "done", state, job["wave"]))
+        return {"host": job["host"], "state": state, "target": "2.0", "before": {"version": "1.0"}}
 
     @activity.defn(name="soak_check")
     def soak_check(p, stage, wave, done, waited):
@@ -669,12 +833,18 @@ def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soure
             return f"no Temporal test server: {e}"
         async with env:
             with ThreadPoolExecutor(8) as pool:
-                async with Worker(env.client, task_queue=activities.QUEUE, workflows=[workflows.Rollout],
-                                  activities=[plan_stage, begin_stage, update_host, soak_check, record, end_stage,
-                                              report], activity_executor=pool):
-                    handle = await env.client.start_workflow(workflows.Rollout.run, {
-                        "plan": {}, "faults": [], "reset_timeout": 900, "actor": "t", "scenario": "none"},
-                        id=f"pipeline-test-{os.getpid()}-{time.monotonic_ns()}", task_queue=activities.QUEUE)
+                async with Worker(env.client, task_queue=activities.QUEUE,
+                                  workflows=[workflows.Rollout, workflows.HostUpdate], activity_executor=pool,
+                                  activities=[plan_stage, begin_stage, host_preflight, host_update, host_reset,
+                                              host_wait, host_post_check, host_done, soak_check, record, end_stage,
+                                              report]):
+                    start = {"plan": {}, "faults": [], "reset_timeout": 900, "actor": "t", "scenario": "none"}
+                    if busy:
+                        await env.client.start_workflow(workflows.Rollout.run, start, id=f"{busy}@{activities.QUEUE}",
+                                                        task_queue=activities.QUEUE)
+                    handle = await env.client.start_workflow(
+                        workflows.Rollout.run, start, id=f"pipeline-test-{os.getpid()}-{time.monotonic_ns()}",
+                        task_queue=activities.QUEUE)
 
                     async def wait():
                         while ((await handle.describe()).status == WorkflowExecutionStatus.RUNNING
@@ -682,7 +852,7 @@ def run_workflow(waves, policy, act, ends=lambda host, attempt: "updated", soure
                             await env.sleep(30)
                     # a minute at most: a workflow that never ends fails the test
                     await asyncio.wait_for(act(handle, wait), 60)
-                    await asyncio.wait_for(handle.result(), 60)
+                    await asyncio.wait_for(handle.result(), 60)  # the holder times out as the server skips on
         return recorded, updated, soaked
     return asyncio.run(main())
 
@@ -723,6 +893,11 @@ def test_run_gates():
     # a stage that can't start: refused, recorded, no host touched
     out = run_workflow({"canary": ["c1"]}, {}, lambda handle, wait: approve_all(handle, wait), refuse="locked: c1")
     assert out[1] == [] and ("-", "run", "refused", "canary") in out[0], out
+    # a later wave whose failures stay under failure_rate passes its gate after its soak, not before: 1 of 10 failed
+    out = run_workflow({"canary": ["c1"], "wave 1": ["a1"], "wave 2": [f"b{n}" for n in range(10)], "wave 3": ["z1"]},
+                       {"strict_waves": 1, "failure_rate": 0.2, "soak": 600}, approve_all,
+                       ends=lambda host, attempt: "failed" if host == "b0" else "updated")
+    assert out[2] == ["canary", "wave 1", "wave 2"], out[2]  # the soaks; the last wave has none
 
 
 # Every stage approved as soon as it waits, until the pipeline ends
@@ -734,22 +909,13 @@ async def approve_all(handle, wait):
         await wait()
 
 
-# The pipeline a drift starts, in test_collect: its start back. Temporal takes no workflow defined in a function
-@temporalio.workflow.defn(name="Rollout")
-class StartedRollout:
-    @temporalio.workflow.run
-    async def run(self, start: dict) -> dict:
-        return start
-
-
 # The site's collect (workflows.Collect), its activities replaced: each host read by an activity of its own, a host that
 # can't be read left out and named, not the run; the views written once every host's read ended, from the snapshots.
-# Only each host's summary comes back through Temporal, never its crawl. Then, when firmware drifted, a pipeline on the
-# site's task queue, with the drift's start; none when nothing did
+# Only each host's summary comes back through Temporal, never its crawl
 def test_collect():
     from temporalio import activity
     from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import UnsandboxedWorkflowRunner, Worker
+    from temporalio.worker import Worker
     done = []
 
     @activity.defn(name="inventory")
@@ -768,12 +934,6 @@ def test_collect():
         done.append("views")
         return ["health"]
 
-    drifted = {}
-
-    @activity.defn(name="drift_pipeline")
-    async def drift_pipeline():
-        return drifted or None
-
     async def main():
         try:
             env = await WorkflowEnvironment.start_time_skipping()
@@ -781,67 +941,57 @@ def test_collect():
             return f"no Temporal test server: {e}"
         async with env:
             with ThreadPoolExecutor(4) as pool:
-                async with (Worker(env.client, task_queue="read", workflows=[workflows.Collect],
-                                   activities=[inventory, collect_host, write_views, drift_pipeline],
-                                   activity_executor=pool),
-                            Worker(env.client, task_queue="site", workflows=[StartedRollout],
-                                   workflow_runner=UnsandboxedWorkflowRunner())):
-                    collect = lambda n: asyncio.wait_for(env.client.execute_workflow(
-                        workflows.Collect.run, id=f"collect-test-{os.getpid()}-{n}", task_queue="read"), 120)
-                    first = await collect(1)
-                    drifted.update(queue="site", start={"plan": {"component": BMC, "hosts": ["h1"]}})
-                    second = await collect(2)
-                    started = await env.client.get_workflow_handle(second["pipeline"] or "none").result()
-                    return first, second, started
+                async with Worker(env.client, task_queue="read", workflows=[workflows.Collect],
+                                  activities=[inventory, collect_host, write_views], activity_executor=pool):
+                    return await asyncio.wait_for(env.client.execute_workflow(
+                        workflows.Collect.run, id=f"collect-test-{os.getpid()}", task_queue="read"), 120)
+    result = asyncio.run(main())
+    if isinstance(result, str):
+        return result
+    assert result["failed"] == ["h2"] and [r["host"] for r in result["read"]] == ["h1", "h3"], result
+    assert done.index("views") == 2 and sorted(done[:2]) == ["h1", "h3"], done  # the views once every host ended
+
+
+# The collect's reads, READS at once at most, whatever the site's size: Temporal's server refuses a workflow more than
+# 2,000 pending activities, and a collect over that never ends. Here 2 at once of 6, with a worker that could take all
+def test_collect_window():
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import UnsandboxedWorkflowRunner, Worker
+    reading, most = set(), []
+
+    @activity.defn(name="inventory")
+    def inventory():
+        return [{"host": f"h{n}"} for n in range(6)]
+
+    @activity.defn(name="collect_host")
+    def collect_host(server):
+        reading.add(server["host"])
+        most.append(len(reading))
+        time.sleep(0.3)
+        reading.discard(server["host"])
+        return {"host": server["host"], "resources": 1, "seconds": 0.3, "stopped": None}
+
+    @activity.defn(name="write_views")
+    def write_views():
+        return []
+
+    async def main():
+        try:
+            env = await WorkflowEnvironment.start_time_skipping()
+        except Exception as e:  # its download failed: offline
+            return f"no Temporal test server: {e}"
+        async with env:
+            with ThreadPoolExecutor(8) as pool, patch.object(workflows, "READS", 2):  # the patch reaches it unsandboxed
+                async with Worker(env.client, task_queue="read", workflows=[workflows.Collect],
+                                  activities=[inventory, collect_host, write_views],
+                                  activity_executor=pool, workflow_runner=UnsandboxedWorkflowRunner()):
+                    return await asyncio.wait_for(env.client.execute_workflow(
+                        workflows.Collect.run, id=f"collect-window-{os.getpid()}", task_queue="read"), 60)
     out = asyncio.run(main())
     if isinstance(out, str):
         return out
-    result, second, started = out
-    assert result["failed"] == ["h2"] and [r["host"] for r in result["read"]] == ["h1", "h3"], result
-    assert done.index("views") == 2 and sorted(done[:2]) == ["h1", "h3"], done  # the views once every host ended
-    # nothing drifted: no pipeline; a drift: a pipeline on the site's task queue, with the drift's start
-    assert result["pipeline"] is None and second["pipeline"].startswith("pipeline-"), (result, second)
-    assert started == drifted["start"], started
-
-
-# Drift: from the collect's snapshots, the hosts not on their baseline, per component. A host on it, one whose read
-# failed, and a component Redfish can't update are none of a pipeline's
-def test_drift():
-    snaps = [{"host": "h1", "resources": lab()}, {"host": "h2", "resources": running(lab(), TARGET)},
-             {"host": "h3", "resources": {rollout.ROOT: {"error": "timeout"}}}]
-    assert rollout.drift(snaps, {MODEL: {BMC: TARGET, "In-band NIC": "9.9"}}) == {BMC: ["h1"]}
-    assert rollout.drift(snaps[1:], {MODEL: {BMC: TARGET}}) == {}
-
-
-# The collect's drift step: on prod (DRIFT_PIPELINES unset) none; on the lab, a pipeline for the drifted component and
-# its hosts, with the lab's plan options over make plan's, a start as make update's; none while one of the site's
-# pipelines runs or started in the last day, which Temporal is asked
-def test_drift_pipeline():
-    listed, recent = [], []
-
-    class Client:
-        def list_workflows(self, query):
-            listed.append(query)
-
-            async def found():
-                for w in recent:
-                    yield w
-            return found()
-    with (patch.object(activities, "load", lambda: [{"host": "h1", "resources": lab()}]),
-          patch.object(rollout, "load_catalog", lambda path: {MODEL: {BMC: TARGET}}),
-          patch.object(activities.activity, "client", Client)):
-        with patch.object(activities, "DRIFT_PIPELINES", None):
-            assert asyncio.run(activities.drift_pipeline()) is None and not listed  # prod: none, Temporal not asked
-        with patch.object(activities, "DRIFT_PIPELINES", '{"allow_downgrade": true}'):
-            got = asyncio.run(activities.drift_pipeline())
-            recent.append(SimpleNamespace(id="pipeline-1", start_time="an hour ago"))
-            assert asyncio.run(activities.drift_pipeline()) is None  # one started in the last day
-    assert got["queue"] == activities.QUEUE and set(got["start"]) == {"plan", "faults", "reset_timeout", "actor",
-                                                                    "scenario"}, got
-    plan = got["start"]["plan"]
-    assert set(plan) == set(activities.PLAN) and (plan["component"], plan["hosts"], plan["allow_downgrade"]) == (
-        BMC, ["h1"], True), plan
-    assert "ExecutionStatus = 'Running' OR StartTime > " in listed[0], listed
+    assert len(out["read"]) == 6 and max(most) == 2, (out, most)
 
 
 # The firmware's ingest (workflows.Ingest), its scripts replaced: nothing is promoted before a person approves, and an
@@ -905,25 +1055,62 @@ def test_ingest():
     assert seen["none passed"] == {"verified": [], "promoted": None} and ran.count("promote") == 2, (seen, ran)
 
 
+# The workflows as they are, against the histories lab runs made (tests/histories, make histories): a running pipeline
+# or collect continues on the newest build at its next step (worker.py, AUTO_UPGRADE), so a change it can't replay
+# would stop it there (Temporal's NondeterminismError). Such a change fails here first: guard it with
+# workflow.patched(), or record the histories again once no run of the old shape is open
+def test_replay():
+    from temporalio.client import WorkflowHistory
+    from temporalio.worker import Replayer
+    files = sorted((ROOT / "tests" / "histories").glob("*.json"))
+    if not files:
+        return "no recorded histories: make histories"
+
+    async def main():
+        replayer = Replayer(workflows=[workflows.Rollout, workflows.HostUpdate, workflows.Collect,
+                                       workflows.Subscribe, workflows.Ingest])
+        for f in files:
+            await replayer.replay_workflow(WorkflowHistory.from_json(f.stem, f.read_text()))
+    asyncio.run(main())
+
+
 # make unlock: each host's lock given back, whichever pipeline held it, and an event of who did, under the lock's
-# pipeline and stage, in the same transaction; a host with no lock says so. Needs the state database
+# pipeline and stage, in the same transaction; a host with no lock says so. A host whose pipeline still runs keeps its
+# lock, as that pipeline may be updating it or about to, unless it left the host needs_attention; so does a host whose
+# own update (HostUpdate) still runs, which outlives a pipeline that ended halfway. Needs the state database
 def test_unlock():
+    from temporalio.client import WorkflowExecutionStatus
     try:
         db = rollout.state_db()
     except SystemExit as e:
         return str(e)
-    p, h1, h2 = (f"test-{os.getpid()}-{n}" for n in ("unlock", "h1", "h2"))
+    p, live, h1, h2, h3, h4, h5 = (f"test-{os.getpid()}-{n}" for n in ("unlock", "live", "h1", "h2", "h3", "h4", "h5"))
     sent = []
+
+    class Client:  # Temporal: live runs, p has ended, h5's own update runs
+        def get_workflow_handle(self, pipeline):
+            async def describe():
+                running = pipeline in (live, f"{h5}@{activities.QUEUE}")
+                return SimpleNamespace(status=WorkflowExecutionStatus.RUNNING if running
+                                       else WorkflowExecutionStatus.COMPLETED)
+            return SimpleNamespace(describe=describe)
     with db.transaction():  # rolled back: a test's locks and events never reach the history
-        assert rollout.lock(db, p, "canary", [h1]) == []
+        assert rollout.lock(db, p, "canary", [h1, h5]) == [] and rollout.lock(db, live, "waves", [h3, h4]) == []
+        rollout.insert(db, [{"at": "2026-12-01T10:00:00+00:00", "pipeline": live, "stage": "waves", "wave": "wave 1",
+                             "host": h4, "step": "done", "state": "needs_attention"}])
         with (patch.object(rollout, "connect", lambda: contextlib.nullcontext(db)),
-              patch.object(rollout, "push_event", lambda e, state: sent.append(e))):
-            rows = activities.unlock_hosts([h1, h2], "cvag@lab")
-        assert rows == [(h1, p), (h2, "no lock")], rows
-        assert db.execute("SELECT count(*) FROM host_locks WHERE host = ANY(%s)", ([h1, h2],)).fetchone() == (0,)
+              patch.object(rollout, "push_event", lambda e, state: sent.append(e)),
+              patch.object(activities.activity, "client", Client)):
+            rows = asyncio.run(activities.unlock_hosts([h1, h2, h3, h4, h5], "cvag@lab"))
+        assert rows == [(h1, f"released from {p}"), (h2, "no lock"),
+                        (h3, f"kept: {live} still runs on it; make cancel, or wait for it to end"),
+                        (h4, f"released from {live}"),
+                        (h5, f"kept: its update {h5}@{activities.QUEUE} still runs; wait for it to end")], rows
+        assert sorted(db.execute("SELECT host FROM host_locks WHERE host = ANY(%s)", ([h1, h2, h3, h4, h5],)).fetchall()
+                      ) == [(h3,), (h5,)]  # the ones a running workflow may still update
         assert db.execute("SELECT stage, step, state, event->>'actor' FROM events WHERE pipeline = %s AND host = %s",
                           (p, h1)).fetchall() == [("canary", "unlock", "released", "cvag@lab")]
-        assert [e["host"] for e in sent] == [h1], sent
+        assert [e["host"] for e in sent] == [h1, h4], sent
         raise rollout.psycopg.Rollback
 
 
@@ -940,6 +1127,20 @@ def test_worker_lost():
     recorded, updated, _ = out
     assert updated == ["c1"], updated  # once: not retried
     assert ("c1", "done", "needs_attention", "canary") in recorded and ("-", "gate", "halted", "canary") in recorded
+    # the host's workflow itself failed, not a step (its end couldn't be recorded): the pipeline leaves it for a person
+    recorded, updated, _ = run_workflow({"canary": ["c1"]}, {}, approve_all,
+                                        ends=lambda host, attempt: RuntimeError("no record"))
+    assert ("c1", "done", "needs_attention", "canary") in recorded and ("-", "gate", "halted", "canary") in recorded
+
+
+# Temporal starts no second update of a host while one runs, its ID <host>@<task queue>: a pipeline that reaches a host
+# whose update from elsewhere still runs leaves it blocked and untouched; the gate counts it as not tried
+def test_host_busy():
+    out = run_workflow({"canary": ["c1"], "wave 1": ["a1"]}, {}, approve_all, busy="c1")
+    if isinstance(out, str):
+        return out
+    recorded, updated, _ = out
+    assert updated == ["a1"] and ("c1", "pre-flight", "block", "canary") in recorded, (updated, recorded)
 
 
 # The state database drops the run's connection (it restarted, the network dropped): the run goes on, its events
@@ -1100,7 +1301,17 @@ def test_cancel():
     assert any("CANCELLED" in str(part) for part in rollout.render(doc))
 
     # the workflow: the canary's soak runs its length and checks its host; wave 1's is cut by the cancel, which checks
-    # nothing, and wave 2 never starts
+    # nothing, and wave 2 never starts. The cancel, an Update, answers where the pipeline was; a second one, or one
+    # without an actor, is refused before it reaches the history
+    from temporalio.client import WorkflowUpdateFailedError
+    answers = []
+
+    async def refused(handle, actor):
+        try:
+            await handle.execute_update(workflows.Rollout.stop, actor)
+        except WorkflowUpdateFailedError as e:
+            return e.cause.message
+
     async def act(handle, wait):
         await wait()
         await handle.execute_update(workflows.Rollout.approve, "cvag")
@@ -1108,13 +1319,47 @@ def test_cancel():
         await handle.execute_update(workflows.Rollout.approve, "cvag")
         while "wave 1's soak" not in (await handle.query(workflows.Rollout.state))["status"]:
             await asyncio.sleep(0.05)
-        await handle.signal(workflows.Rollout.stop, "cvag")
+        answers.append(await refused(handle, " "))
+        answers.append(await handle.execute_update(workflows.Rollout.stop, "cvag"))
+        answers.append(await refused(handle, "cvag"))
     out = run_workflow({"canary": ["c1"], "wave 1": ["a1"], "wave 2": ["b1"]}, {"soak": 600}, act)
     if isinstance(out, str):
         return out
     recorded, updated, soaked = out
+    assert answers[0] == "who cancels it: an actor is needed", answers
+    assert answers[1].startswith("cancelled by cvag at ") and "during 'waves: wave 1's soak, 600s'" in answers[1], answers
+    assert answers[2].startswith("cancelled already, by cvag at "), answers
     assert (updated, soaked) == (["c1", "a1"], ["canary"]), (updated, soaked)
     assert ("-", "run", "cancelled", "wave 2") in recorded, recorded
+    assert not [r for r in recorded if r[1] == "gate" and r[3] == "wave 2"], recorded  # never begun, so no gate
+
+    # a cancel during a wave: the host under way finishes, the wave's other hosts never start
+    started = []
+
+    def ends(host, attempt):
+        if host != "c1":
+            started.append(host)
+            time.sleep(0.5)  # under way while the cancel comes
+        return "updated"
+
+    async def act_during(handle, wait):
+        await approve_all_but_last(handle, wait)
+        while not started:
+            await asyncio.sleep(0.01)
+        await handle.execute_update(workflows.Rollout.stop, "cvag")
+    out = run_workflow({"canary": ["c1"], "wave 1": [f"w{n}" for n in range(6)]}, {"max_parallel": 1}, act_during,
+                       ends=ends)
+    recorded, updated, _ = out
+    assert updated == ["c1", "w0"], updated
+    assert ("-", "run", "cancelled", "wave 1") in recorded, recorded
+
+
+# Both stages approved, the second without waiting for it to end
+async def approve_all_but_last(handle, wait):
+    await wait()
+    await handle.execute_update(workflows.Rollout.approve, "cvag")
+    await wait()
+    await handle.execute_update(workflows.Rollout.approve, "cvag")
 
 
 # Who: ROLLOUT_ACTOR when what started the run sets it, else the account sudo came from, else the account, at the host.

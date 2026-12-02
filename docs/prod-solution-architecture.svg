@@ -1,26 +1,29 @@
-<svg viewBox="0 0 1100 740" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The dashed outlines' colours show where each section runs: blue for the control plane, with its supply chain and observability; amber for each site and its out-of-band management network. A production firmware-update system, the target for this rollout at fleet scale. Supply chain: in quarantine, the only internet-facing zone, a fetch step downloads vendor images from the vendor's domains only, and a sandbox with no network unpacks each package and checks its signatures against pinned keys; images are then tested on lab hosts of every model and promoted into an approved store such as Artifactory or S3. Control plane: an operator requests and approves a rollout through an API and CLI; the workflow engine, Temporal, one service of the control plane with an authorizer (mTLS or JWT) and its UI, runs one workflow per pipeline and keeps its execution history in its own store; the firmware catalog of baselines and images per model, YAML reviewed in git, and the inventory in NetBox or Nautobot feed the pipeline, and each host's state, locks and audit trail go to a rollout state database in PostgreSQL. Each site: a rollout worker, Temporal's worker on the site's own task queue, polls the engine for the work of each wave, so the site only connects out, gets BMC credentials from Vault; account rotation requires a validated integration, drives updates, tasks and resets over Redfish on the BMCs, and reports inventory and health back. Each BMC contains an EventService resource; each site's event receiver subscribes to it, receives its events over HTTPS and forwards them to Loki. The receiver subscribes to EventService, receives Event payloads and forwards them to Loki; this is future work. A site image cache fetches each image from the approved store cached per site; a BMC that offers SimpleUpdate pulls it from the cache, and for a push-only BMC the agent reads it from the cache and pushes it to MultipartHttpPushUri; the BMCs manage the GPU hosts. Observability: Prometheus, Loki and Grafana are separate services. each site's Prometheus agent pushes its metrics to Prometheus (remote write), agents push rollout events into Loki, and the event receiver forwards BMC events into Loki. Prometheus and Loki are Grafana's data sources, with separate arrows from each to Grafana. Prometheus sends alerts for halts and quarantines to Alertmanager. In-band updates: for a component Redfish doesn't reach, the workflow engine hands the step to each site's in-band runner, a worker of its own on its own task queue, which runs ansible-runner on one host: it connects over SSH and runs the vendor's tool, such as mstflint or mlxup for ConnectX and InfiniBand adapters. The site agent reaches only the BMCs, the in-band runner only the hosts; it is the same pipeline with its own update step. Each site is drawn as its two networks: out-of-band, the BMC management network, with the site agent, the image cache, the BMCs and the event receiver; in-band, the hosts' network, with the in-band runner, the hosts and the scheduler, through which the in-band runner drains and undrains hosts through a validated integration. Each BMC manages its host across the two. The image cache serves both networks, and the in-band runner checks each image's sha256 as the site agent does. Only the workflow engine spans the two networks: it orders each worker's steps, such as an in-band drain before an out-of-band update and reset, then an in-band check and undrain.">
+<svg viewBox="0 0 1100 840" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A production firmware-update system, the target for this rollout at fleet scale, as docs/production.md describes it; lab-solution-architecture.svg draws the lab on the same layout, each part at the same place. Supply chain: in quarantine, the only internet-facing zone, a fetch step downloads vendor images from the vendor's domains only, and a sandbox with no network unpacks each package and verifies its signatures against pinned keys; images are then tested on lab hosts of every model and promoted into an approved store such as Artifactory or S3. The ingest worker, a Temporal worker in the control plane, runs these steps and writes the firmware catalog. Control plane: the catalog is YAML reviewed in git, which the inventory, NetBox or Nautobot, pulls to show it; an operator requests and approves a rollout through an API and CLI; the workflow engine, Temporal with an authorizer (mTLS or JWT), runs one workflow per pipeline and keeps its history in its own store; the rollout state database, PostgreSQL, keeps each host's state, locks and audit trail: the rollout worker's activities read and write it, not the engine, and the CLI and Grafana read it; BMC credentials come from Vault. Each site is two networks, and the engine hands each worker its tasks. Out of band, the BMC management network: the site's Temporal workers, the rollout worker and the collect worker, read the catalog, the inventory and their BMC credentials. The rollout worker takes each host from provisioning (Ironic or Metal3, which owns its power and boot) and gives it back, and drives updates and resets over Redfish: it pushes an image it took from the site's image cache to a push-only BMC's MultipartHttpPushUri, and a BMC that offers SimpleUpdate pulls the image from the cache, which fills itself from the approved store. The collect worker reads every BMC. The site's Prometheus agent scrapes both workers' /metrics and remote-writes them to Prometheus; the workers send their events and the BMCs' logs to Loki; each BMC's EventService posts its events over HTTPS to the site's event receiver, Vector, which forwards them to Loki. In band, the hosts' network: for a component Redfish doesn't reach, the engine hands the step to the in-band runner, which runs ansible-runner over SSH with the vendor's tool, such as mstflint or mlxup, takes its images from the same cache with their sha256 checked, and drains and undrains hosts through the scheduler; the BMCs manage the hosts. Observability: Prometheus also scrapes Temporal's own metrics and sends alerts for halts and quarantines to Alertmanager; Prometheus, Loki and the state database are Grafana's data sources.">
   <style>
     .ps text { font-family: var(--mono, monospace); }
     .ps .bg { fill: var(--bg-deep, #050708); }
     .ps .box { fill: var(--surface, #0d1417); stroke: var(--line, #2a3538); }
-    .ps .name { fill: var(--fg, #e6f7fa); font-size: 12.5px; font-weight: 600; }
-    .ps .sub { fill: var(--dim, #6f8f97); font-size: 10px; }
-    .ps .band { fill: var(--dim, #6f8f97); font-size: 9.5px; letter-spacing: .14em; }
+    .ps .name { fill: var(--fg, #e6f7fa); font-size: 15px; font-weight: 600; }
+    .ps .sub { fill: var(--dim, #6f8f97); font-size: 12px; }
+    .ps .band { fill: var(--dim, #6f8f97); font-size: 11px; letter-spacing: .14em; }
     .ps .band.hi { fill: var(--teal, #00ffc8); }
-    .ps .lbl { fill: var(--dim, #6f8f97); font-size: 10px; }
-    .ps .zone { fill: var(--dim, #6f8f97); font-size: 9px; letter-spacing: .14em; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
+    .ps .lbl { fill: var(--dim, #6f8f97); font-size: 12px; }
+    .ps .zone { fill: var(--dim, #6f8f97); font-size: 11px; letter-spacing: .14em; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
     .ps .cut { fill: none; stroke: var(--line, #2a3538); stroke-width: 1; stroke-dasharray: 5 5; }
-    /* where a section runs: the planes' blue and amber in lab-stack.svg, muted so an outline doesn't read as a connection */
+    /* where a section runs: blue the control plane, with its supply chain and observability; amber each site;
+       purple the site's Temporal workers */
     .ps .cut.ctl { stroke: #476da2; }
     .ps .cut.site { stroke: #9e743c; }
+    .ps .cut.group { stroke: #7c6aa8; }
     /* a connection in its service's colour; the hardware link is the only solid one */
     .ps .edge { fill: none; stroke-width: 1.2; stroke-dasharray: 5 4; }
     .ps .edge.g-hw { stroke-dasharray: none; }
-    .ps .elabel { fill: var(--fg, #e6f7fa); font-size: 10px; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
+    .ps .elabel { fill: var(--fg, #e6f7fa); font-size: 12px; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
     .ps .g-img { stroke: #00ffc8; } .ps .bar.g-img { fill: #00ffc8; stroke: none; }
     .ps .g-rf { stroke: #ffb454; } .ps .bar.g-rf { fill: #ffb454; stroke: none; }
-    .ps .g-sch { stroke: #b18cff; } .ps .bar.g-sch { fill: #b18cff; stroke: none; }
+    .ps .g-sch { stroke: #c9d1d9; } .ps .bar.g-sch { fill: #c9d1d9; stroke: none; }
     .ps .g-wf { stroke: #6ea8ff; } .ps .bar.g-wf { fill: #6ea8ff; stroke: none; }
+    .ps .g-tmp { stroke: #b48cff; } .ps .bar.g-tmp { fill: #b48cff; stroke: none; }
     .ps .g-inv { stroke: #7cc977; } .ps .bar.g-inv { fill: #7cc977; stroke: none; }
     .ps .g-obs { stroke: #ff5c8a; } .ps .bar.g-obs { fill: #ff5c8a; stroke: none; }
     .ps .g-sec { stroke: #e5c04a; } .ps .bar.g-sec { fill: #e5c04a; stroke: none; }
@@ -35,161 +38,155 @@
   <defs>
     <marker id="ps-img" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #00ffc8"/></marker>
     <marker id="ps-rf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ffb454"/></marker>
-    <marker id="ps-sch" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #b18cff"/></marker>
+    <marker id="ps-sch" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #c9d1d9"/></marker>
     <marker id="ps-wf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #6ea8ff"/></marker>
+    <marker id="ps-tmp" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #b48cff"/></marker>
     <marker id="ps-inv" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #7cc977"/></marker>
     <marker id="ps-obs" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ff5c8a"/></marker>
-    <marker id="ps-ib" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #f78c6c"/></marker>
     <marker id="ps-sec" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #e5c04a"/></marker>
+    <marker id="ps-ib" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #f78c6c"/></marker>
   </defs>
   <g class="ps">
-    <rect class="bg" x="0" y="0" width="1100" height="740" rx="12"/>
-    <text class="band hi" x="20" y="24">SUPPLY CHAIN · FW IMAGE LIFECYCLE</text>
-    <text class="band" x="1080" y="24" text-anchor="end">TARGET ARCHITECTURE</text>
+    <rect class="bg" x="0" y="0" width="1100" height="840" rx="12"/>
+    <!-- the layout of lab-solution-architecture.svg too: each part at the same place in both -->
     <rect class="cut ctl" x="20" y="30" width="1060" height="74" rx="10"/>
+    <rect class="cut" x="240" y="37" width="410" height="60" rx="8"/>
+    <rect class="cut ctl" x="20" y="130" width="600" height="200" rx="10"/>
+    <rect class="cut ctl" x="650" y="130" width="430" height="200" rx="10"/>
+    <rect class="cut site" x="20" y="362" width="1060" height="408" rx="10"/>
+    <rect class="cut site" x="40" y="378" width="1030" height="246" rx="10"/>
+    <rect class="cut" x="40" y="634" width="1030" height="110" rx="8"/>
+    <rect class="cut group" x="250" y="392" width="340" height="74" rx="8"/>
     <rect class="box" x="40" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="40" y="52" width="3" height="30" rx="1.5"/>
     <text class="name" x="130" y="72" text-anchor="middle">Vendor downloads</text>
-    <!-- quarantine, the only internet-facing zone: fetch reaches the vendor's domains only; the sandbox unpacks the
-         package and checks its signatures against the pinned keys with no network, read-only, as an unprivileged user -->
-    <rect class="cut" x="240" y="37" width="410" height="60" rx="8"/>
-    <text class="zone" x="445" y="41" text-anchor="middle">QUARANTINE · INTERNET-FACING</text>
     <rect class="box" x="250" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="250" y="52" width="3" height="30" rx="1.5"/>
     <text class="name" x="340" y="64" text-anchor="middle">Fetch</text><text class="sub" x="340" y="80" text-anchor="middle">vendor domains only</text>
     <rect class="box" x="460" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="460" y="52" width="3" height="30" rx="1.5"/>
-    <text class="name" x="550" y="64" text-anchor="middle">Sandbox</text><text class="sub" x="550" y="80" text-anchor="middle">unpack · verify · offline</text>
+    <text class="name" x="550" y="64" text-anchor="middle">Sandbox</text><text class="sub" x="550" y="80" text-anchor="middle">verify · offline</text>
     <rect class="box" x="670" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="670" y="52" width="3" height="30" rx="1.5"/>
     <text class="name" x="760" y="64" text-anchor="middle">Lab test</text><text class="sub" x="760" y="80" text-anchor="middle">real hosts, all models</text>
     <rect class="box" x="880" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="880" y="52" width="3" height="30" rx="1.5"/>
     <text class="name" x="970" y="64" text-anchor="middle">Approved store</text><text class="sub" x="970" y="80" text-anchor="middle">Artifactory or S3</text>
+    <rect class="box" x="40" y="140" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="125" y="160" text-anchor="middle">Firmware catalog</text><text class="sub" x="125" y="176" text-anchor="middle">YAML in git, reviewed</text>
+    <rect class="box" x="40" y="206" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="214" width="3" height="30" rx="1.5"/>
+    <text class="name" x="125" y="226" text-anchor="middle">Inventory / CMDB</text><text class="sub" x="125" y="242" text-anchor="middle">NetBox or Nautobot</text>
+    <rect class="box" x="40" y="266" width="170" height="46" rx="8"/><rect class="bar g-sec" x="40" y="274" width="3" height="30" rx="1.5"/>
+    <text class="name" x="125" y="286" text-anchor="middle">Secrets</text><text class="sub" x="125" y="302" text-anchor="middle">Vault</text>
+    <rect class="box" x="260" y="140" width="170" height="46" rx="8"/><rect class="bar g-tmp" x="260" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="345" y="160" text-anchor="middle">Ingest worker</text><text class="sub" x="345" y="176" text-anchor="middle">Temporal worker</text>
+    <rect class="box" x="260" y="266" width="170" height="46" rx="8"/><rect class="bar g-tmp" x="260" y="274" width="3" height="30" rx="1.5"/>
+    <text class="name" x="345" y="286" text-anchor="middle">Engine store</text><text class="sub" x="345" y="302" text-anchor="middle">its own database</text>
+    <rect class="box" x="450" y="140" width="160" height="46" rx="8"/><rect class="bar g-wf" x="450" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="530" y="160" text-anchor="middle">Rollout state DB</text><text class="sub" x="530" y="176" text-anchor="middle">PostgreSQL</text>
+    <rect class="box" x="450" y="206" width="160" height="46" rx="8"/><rect class="bar g-wf" x="450" y="214" width="3" height="30" rx="1.5"/>
+    <text class="name" x="530" y="226" text-anchor="middle">API + CLI</text><text class="sub" x="530" y="242" text-anchor="middle">request · approve</text>
+    <rect class="box" x="450" y="266" width="160" height="46" rx="8"/><rect class="bar g-tmp" x="450" y="274" width="3" height="30" rx="1.5"/>
+    <text class="name" x="530" y="286" text-anchor="middle">Workflow engine</text><text class="sub" x="530" y="302" text-anchor="middle">Temporal · authz</text>
+    <rect class="box" x="666" y="146" width="180" height="46" rx="8"/><rect class="bar g-obs" x="666" y="154" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="166" text-anchor="middle">Grafana</text><text class="sub" x="756" y="182" text-anchor="middle">dashboards</text>
+    <rect class="box" x="884" y="146" width="180" height="46" rx="8"/><rect class="bar g-obs" x="884" y="154" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="166" text-anchor="middle">Alertmanager</text><text class="sub" x="974" y="182" text-anchor="middle">halts · quarantines</text>
+    <rect class="box" x="666" y="256" width="180" height="46" rx="8"/><rect class="bar g-obs" x="666" y="264" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="276" text-anchor="middle">Prometheus</text><text class="sub" x="756" y="292" text-anchor="middle">metrics data source</text>
+    <rect class="box" x="884" y="256" width="180" height="46" rx="8"/><rect class="bar g-obs" x="884" y="264" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="276" text-anchor="middle">Loki</text><text class="sub" x="974" y="292" text-anchor="middle">logs data source</text>
+    <rect class="box" x="260" y="408" width="150" height="46" rx="8"/><rect class="bar g-tmp" x="260" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="335" y="436" text-anchor="middle">Collect worker</text>
+    <rect class="box" x="430" y="408" width="150" height="46" rx="8"/><rect class="bar g-tmp" x="430" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="505" y="436" text-anchor="middle">Rollout worker</text>
+    <rect class="box" x="666" y="408" width="180" height="46" rx="8"/><rect class="bar g-obs" x="666" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="436" text-anchor="middle">Prometheus agent</text>
+    <rect class="box" x="884" y="408" width="180" height="46" rx="8"/><rect class="bar g-img" x="884" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="428" text-anchor="middle">Image cache</text><text class="sub" x="974" y="444" text-anchor="middle">HTTPS cache</text>
+    <rect class="box" x="50" y="530" width="160" height="46" rx="8"/><rect class="bar g-sch" x="50" y="538" width="3" height="30" rx="1.5"/>
+    <text class="name" x="130" y="550" text-anchor="middle">Provisioning</text><text class="sub" x="130" y="566" text-anchor="middle">Ironic or Metal3</text>
+    <rect class="box" x="450" y="530" width="170" height="82" rx="8"/><rect class="bar g-rf" x="450" y="538" width="3" height="66" rx="1.5"/>
+    <text class="name" x="535" y="549" text-anchor="middle">BMCs</text>
+    <rect class="box" x="462" y="572" width="146" height="28" rx="6"/><rect class="bar g-obs" x="462" y="578" width="3" height="16" rx="1.5"/>
+    <text class="name" x="535" y="591" text-anchor="middle">EventService</text>
+    <rect class="box" x="884" y="530" width="180" height="46" rx="8"/><rect class="bar g-obs" x="884" y="538" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="550" text-anchor="middle">Event receiver</text><text class="sub" x="974" y="566" text-anchor="middle">Vector · HTTPS</text>
+    <rect class="box" x="50" y="660" width="160" height="46" rx="8"/><rect class="bar g-ib" x="50" y="668" width="3" height="30" rx="1.5"/>
+    <text class="name" x="130" y="680" text-anchor="middle">In-band runner</text><text class="sub" x="130" y="696" text-anchor="middle">ansible-runner</text>
+    <rect class="box" x="450" y="660" width="170" height="46" rx="8"/><rect class="bar g-hw" x="450" y="668" width="3" height="30" rx="1.5"/>
+    <text class="name" x="535" y="680" text-anchor="middle">Hosts</text><text class="sub" x="535" y="696" text-anchor="middle">GPU servers</text>
+    <rect class="box" x="666" y="660" width="180" height="46" rx="8"/><rect class="bar g-sch" x="666" y="668" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="680" text-anchor="middle">Scheduler</text><text class="sub" x="756" y="696" text-anchor="middle">site integration</text>
     <path class="edge g-img" d="M220 67H246" marker-end="url(#ps-img)"/>
     <path class="edge g-img" d="M430 67H456" marker-end="url(#ps-img)"/>
     <path class="edge g-img" d="M640 67H666" marker-end="url(#ps-img)"/>
     <path class="edge g-img" d="M850 67H876" marker-end="url(#ps-img)"/>
-    <text class="band hi" x="20" y="124">CONTROL PLANE</text>
-    <rect class="cut ctl" x="20" y="130" width="610" height="200" rx="10"/>
-    <rect class="box" x="40" y="140" width="170" height="46" rx="8"/><rect class="bar g-wf" x="40" y="148" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="160" text-anchor="middle">Rollout API + CLI</text><text class="sub" x="125" y="176" text-anchor="middle">request · approve</text>
-    <rect class="box" x="40" y="206" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="226" text-anchor="middle">Firmware catalog</text><text class="sub" x="125" y="242" text-anchor="middle">YAML in git, reviewed</text>
-    <rect class="box" x="40" y="266" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="274" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="286" text-anchor="middle">Inventory / CMDB</text><text class="sub" x="125" y="302" text-anchor="middle">NetBox or Nautobot</text>
-    <rect class="box" x="260" y="140" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="148" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="160" text-anchor="middle">Engine store</text><text class="sub" x="345" y="176" text-anchor="middle">Temporal's own database</text>
-    <rect class="box" x="260" y="206" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="226" text-anchor="middle">Workflow engine</text><text class="sub" x="345" y="242" text-anchor="middle">Temporal · authorizer · UI</text>
-    <rect class="box" x="450" y="206" width="170" height="46" rx="8"/><rect class="bar g-wf" x="450" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="535" y="226" text-anchor="middle">Rollout state DB</text><text class="sub" x="535" y="242" text-anchor="middle">PostgreSQL · locks · audit</text>
-    <rect class="box" x="450" y="266" width="170" height="46" rx="8"/><rect class="bar g-sec" x="450" y="274" width="3" height="30" rx="1.5"/>
-    <text class="name" x="535" y="286" text-anchor="middle">Secrets</text><text class="sub" x="535" y="302" text-anchor="middle">Vault</text>
-    <path class="edge g-wf" d="M210 163H235V218H256" marker-end="url(#ps-wf)"/>
-    <path class="edge g-inv" d="M210 229H256" marker-end="url(#ps-inv)"/>
-    <path class="edge g-inv" d="M210 289H235V240H256" marker-end="url(#ps-inv)"/>
-    <path class="edge g-wf" d="M345 190V202" marker-end="url(#ps-wf)" marker-start="url(#ps-wf)"/>
-    <path class="edge g-wf" d="M434 229H446" marker-end="url(#ps-wf)" marker-start="url(#ps-wf)"/>
-    <text class="band hi" x="650" y="124">OBSERVABILITY</text>
-    <rect class="cut ctl" x="650" y="130" width="430" height="200" rx="10"/>
-    <g id="prometheus">
-      <rect class="box" x="666" y="146" width="190" height="46" rx="8"/><rect class="bar g-obs" x="666" y="154" width="3" height="30" rx="1.5"/>
-      <text class="name" x="761" y="166" text-anchor="middle">Prometheus</text><text class="sub" x="761" y="182" text-anchor="middle">metrics data source</text>
-    </g>
-    <g id="loki">
-      <rect class="box" x="874" y="146" width="190" height="46" rx="8"/><rect class="bar g-obs" x="874" y="154" width="3" height="30" rx="1.5"/>
-      <text class="name" x="969" y="166" text-anchor="middle">Loki</text><text class="sub" x="969" y="182" text-anchor="middle">logs data source</text>
-    </g>
-    <g id="grafana">
-      <rect class="box" x="874" y="256" width="190" height="46" rx="8"/><rect class="bar g-obs" x="874" y="264" width="3" height="30" rx="1.5"/>
-      <text class="name" x="969" y="276" text-anchor="middle">Grafana</text><text class="sub" x="969" y="292" text-anchor="middle">dashboards · queries both</text>
-    </g>
-    <rect class="box" x="666" y="256" width="190" height="46" rx="8"/><rect class="bar g-obs" x="666" y="264" width="3" height="30" rx="1.5"/>
-    <text class="name" x="761" y="276" text-anchor="middle">Alertmanager</text><text class="sub" x="761" y="292" text-anchor="middle">halts · quarantines</text>
-    <path class="edge g-obs" d="M430 214H440V163H662" marker-end="url(#ps-obs)"/>
-    <text class="elabel" x="535" y="157" text-anchor="middle">rollout metrics</text>
-    <path id="prometheus-to-grafana" class="edge g-obs" d="M812 192V220H918V252" marker-end="url(#ps-obs)"/>
-    <path id="loki-to-grafana" class="edge g-obs" d="M1020 192V252" marker-end="url(#ps-obs)"/>
-    <text class="elabel" x="969" y="240" text-anchor="middle">data sources</text>
-    <path class="edge g-obs" d="M722 192V252" marker-end="url(#ps-obs)"/>
-    <text class="elabel" x="714" y="226" text-anchor="end">alerts</text>
-    <text class="band hi" x="20" y="356">EACH SITE</text>
-    <text class="elabel" x="1030" y="358" text-anchor="end">a worker per network; the engine orders their steps</text>
-    <rect class="cut site" x="20" y="362" width="1060" height="300" rx="10"/>
-    <!-- each site is two networks: out-of-band, the BMC management network; in-band, the hosts' network -->
-    <rect class="cut site" x="30" y="378" width="1040" height="180" rx="8"/>
-    <text class="zone" x="800" y="381" text-anchor="middle">OUT-OF-BAND · BMC MANAGEMENT NETWORK</text>
-    <rect class="cut" x="30" y="568" width="1040" height="86" rx="8"/>
-    <text class="zone" x="800" y="571" text-anchor="middle">IN-BAND · HOST NETWORK</text>
-    <rect class="box" x="260" y="390" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="398" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="410" text-anchor="middle">Rollout worker</text><text class="sub" x="345" y="426" text-anchor="middle">Temporal worker · Redfish</text>
-    <rect class="box" x="666" y="390" width="198" height="46" rx="8"/><rect class="bar g-img" x="666" y="398" width="3" height="30" rx="1.5"/>
-    <text class="name" x="765" y="410" text-anchor="middle">Image cache</text><text class="sub" x="765" y="426" text-anchor="middle">HTTPS cache</text>
-    <rect class="box" x="40" y="594" width="170" height="46" rx="8"/><rect class="bar g-sch" x="40" y="602" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="614" text-anchor="middle">Scheduler</text><text class="sub" x="125" y="630" text-anchor="middle">site integration</text>
-    <g id="bmcs">
-      <rect class="box" x="450" y="470" width="170" height="78" rx="8"/><rect class="bar g-rf" x="450" y="478" width="3" height="62" rx="1.5"/>
-      <text class="name" x="535" y="490" text-anchor="middle">BMCs</text>
-      <g id="bmc-eventservice">
-        <rect class="box" x="462" y="506" width="146" height="28" rx="6"/><rect class="bar g-obs" x="462" y="512" width="3" height="16" rx="1.5"/>
-        <text class="name" x="535" y="524" text-anchor="middle">EventService</text>
-      </g>
-    </g>
-    <rect class="box" x="666" y="594" width="198" height="46" rx="8"/><rect class="bar g-hw" x="666" y="602" width="3" height="30" rx="1.5"/>
-    <text class="name" x="765" y="614" text-anchor="middle">Hosts</text><text class="sub" x="765" y="630" text-anchor="middle">GPU servers</text>
-    <!-- the event receiver: each BMC posts its EventService events to it, over HTTPS, as its subscription says; it
-         forwards them to Loki. Proposed, not built: README.md, What needs to be done: BMC events -->
-    <rect class="box" x="884" y="470" width="180" height="46" rx="8"/><rect class="bar g-obs" x="884" y="478" width="3" height="30" rx="1.5"/>
-    <text class="name" x="974" y="490" text-anchor="middle">Event receiver</text><text class="sub" x="974" y="506" text-anchor="middle">HTTPS · subscriptions</text>
-    <!-- in-band: for what Redfish doesn't reach, the in-band runner runs ansible-runner on one host: SSH, the vendor's tool
-         (mstflint, mlxup, nvme-cli). A worker of its own, on its own task queue: it reaches the hosts over SSH, the site
-         agent only the BMCs. README.md, Out-of-band and in-band updates -->
-    <rect class="box" x="240" y="594" width="190" height="46" rx="8"/><rect class="bar g-ib" x="240" y="602" width="3" height="30" rx="1.5"/>
-    <text class="name" x="335" y="614" text-anchor="middle">In-band runner</text><text class="sub" x="335" y="630" text-anchor="middle">ansible-runner · vendor tool</text>
-    <path class="edge g-ib" d="M260 248H250V590" marker-end="url(#ps-ib)"/>
-    <text class="elabel" x="244" y="384" text-anchor="end">in-band steps</text>
-    <path class="edge g-ib" d="M430 617H662" marker-end="url(#ps-ib)"/>
-    <text class="elabel" x="546" y="631" text-anchor="middle">SSH · mstflint, mlxup</text>
-    <!-- the cache serves both networks (or each has its own from the same store); the runner checks the sha256 -->
-    <path class="edge g-img" d="M656 436V600H434" marker-end="url(#ps-img)"/>
-    <text class="elabel" x="520" y="596" text-anchor="middle">image, sha256 checked</text>
-    <path class="edge g-wf" d="M345 252V386" marker-end="url(#ps-wf)"/>
-    <text class="elabel" x="352" y="300" text-anchor="start">tasks, polled</text>
-    <path class="edge g-sec" d="M530 312V372H400V386" marker-end="url(#ps-sec)"/>
-    <text class="elabel" x="465" y="367" text-anchor="middle">BMC credentials</text>
-    <path class="edge g-img" d="M1060 67H1074V413H868" marker-end="url(#ps-img)"/>
-    <text class="elabel" x="965" y="407" text-anchor="middle">cached per site</text>
-    <path class="edge g-sch" d="M240 617H214" marker-end="url(#ps-sch)"/>
-    <text class="elabel" x="225" y="651" text-anchor="middle">drain / undrain</text>
-    <path class="edge g-rf" d="M345 436V458H530V466" marker-end="url(#ps-rf)" marker-start="url(#ps-rf)"/>
-    <text class="elabel" x="438" y="454" text-anchor="middle">Redfish: update · task · reset</text>
-    <path class="edge g-img" d="M765 436V462H600V466" marker-end="url(#ps-img)"/>
-    <text class="elabel" x="690" y="458" text-anchor="middle">pull: SimpleUpdate</text>
-    <path class="edge g-img" d="M666 428H434" marker-end="url(#ps-img)"/>
-    <text class="elabel" x="548" y="424" text-anchor="middle">file, to push it</text>
-    <path class="edge g-hw" d="M535 548V580H700V594"/>
-    <text class="elabel" x="618" y="592" text-anchor="middle">manages</text>
-    <path class="edge g-inv" d="M290 390V342H125V316" marker-end="url(#ps-inv)"/>
-    <text class="elabel" x="190" y="338" text-anchor="middle">inventory · health</text>
-    <path class="edge g-obs" d="M430 398H640V180H662" marker-end="url(#ps-obs)"/>
-    <text class="elabel" x="535" y="392" text-anchor="middle">metrics · remote write</text>
-    <path class="edge g-obs" d="M430 414H634V204H960V196" marker-end="url(#ps-obs)"/>
-    <text class="elabel" x="535" y="410" text-anchor="middle">rollout events</text>
-    <path id="eventservice-to-receiver" class="edge g-obs" d="M608 520H638V546H974V520" marker-end="url(#ps-obs)">
-      <title>Each BMC's EventService posts its events to the event receiver, as its subscription says; proposed</title>
-    </path>
-    <text class="elabel" x="860" y="540" text-anchor="middle">BMC events · HTTPS POST</text>
-    <path id="receiver-to-loki" class="edge g-obs" d="M1064 493H1090V169H1068" marker-end="url(#ps-obs)">
-      <title>The event receiver forwards the BMC events to Loki; proposed</title>
-    </path>
-    <text class="elabel" x="1084" y="348" text-anchor="end">to Loki</text>
-    <g transform="translate(0 140)">
-    <text class="band" x="20" y="560">CONNECTIONS</text>
-    <path class="edge g-img" d="M150 557H172"/><text class="lbl" x="180" y="560">Images</text>
-    <path class="edge g-rf" d="M335 557H357"/><text class="lbl" x="365" y="560">Redfish (BMC)</text>
-    <path class="edge g-sch" d="M520 557H542"/><text class="lbl" x="550" y="560">Scheduler</text>
-    <path class="edge g-wf" d="M705 557H727"/><text class="lbl" x="735" y="560">Workflow and state</text>
-    <path class="edge g-ib" d="M890 557H912"/><text class="lbl" x="920" y="560">In-band (SSH)</text>
-    <path class="edge g-inv" d="M150 577H172"/><text class="lbl" x="180" y="580">Inventory and catalog</text>
-    <path class="edge g-obs" d="M335 577H357"/><text class="lbl" x="365" y="580">Observability</text>
-    <path class="edge g-sec" d="M520 577H542"/><text class="lbl" x="550" y="580">Secrets</text>
-    <path class="edge g-hw" d="M705 577H727"/><text class="lbl" x="735" y="580">Hardware</text>
-    </g>
+    <path class="edge g-inv" d="M260 158H214" marker-end="url(#ps-inv)"/>
+    <path class="edge g-tmp" d="M345 140V108" marker-end="url(#ps-tmp)"/>
+    <path class="edge g-inv" d="M125 186V202" marker-end="url(#ps-inv)"/>
+    <path class="edge g-tmp" d="M430 289H446" marker-end="url(#ps-tmp)" marker-start="url(#ps-tmp)"/>
+    <path class="edge g-tmp" d="M460 266V259H345V190" marker-end="url(#ps-tmp)"/>
+    <path class="edge g-wf" d="M530 252V262" marker-end="url(#ps-wf)"/>
+    <path class="edge g-wf" d="M530 186V202" marker-end="url(#ps-wf)"/>
+    <path class="edge g-obs" d="M610 289H662" marker-end="url(#ps-obs)"/>
+    <path class="edge g-wf" d="M610 165H662" marker-end="url(#ps-wf)"/>
+    <path class="edge g-obs" d="M756 256V196" marker-end="url(#ps-obs)"/>
+    <path class="edge g-obs" d="M900 256V224H820V196" marker-end="url(#ps-obs)"/>
+    <path class="edge g-obs" d="M830 256V236H950V196" marker-end="url(#ps-obs)"/>
+    <path class="edge g-inv" d="M210 175H236V420H246" marker-end="url(#ps-inv)"/>
+    <path class="edge g-inv" d="M210 229H236" marker-end="url(#ps-inv)"/>
+    <path class="edge g-tmp" d="M460 312V342H420V388" marker-end="url(#ps-tmp)"/>
+    <path class="edge g-sec" d="M210 289H228V440H246" marker-end="url(#ps-sec)"/>
+    <path class="edge g-tmp" d="M460 312V342H30V683H46" marker-end="url(#ps-tmp)"/>
+    <path class="edge g-wf" d="M610 175H630V372H560V404" marker-end="url(#ps-wf)" marker-start="url(#ps-wf)"/>
+    <path class="edge g-img" d="M1060 67H1092V431H1068" marker-end="url(#ps-img)"/>
+    <path class="edge g-img" d="M900 454V490H560V458" marker-end="url(#ps-img)"/>
+    <path class="edge g-rf" d="M505 454V526" marker-end="url(#ps-rf)" marker-start="url(#ps-rf)"/>
+    <path class="edge g-img" d="M950 454V520H600V526" marker-end="url(#ps-img)"/>
+    <path class="edge g-rf" d="M450 540H300V458" marker-end="url(#ps-rf)"/>
+    <path class="edge g-obs" d="M590 424H662" marker-end="url(#ps-obs)"/>
+    <path class="edge g-obs" d="M756 408V306" marker-end="url(#ps-obs)"/>
+    <path class="edge g-obs" d="M590 462H865V279H880" marker-end="url(#ps-obs)"/>
+    <path class="edge g-obs" d="M608 586H640V600H974V580" marker-end="url(#ps-obs)"/>
+    <path class="edge g-obs" d="M884 553H865V462" marker-end="url(#ps-obs)"/>
+    <path class="edge g-sch" d="M130 530V500H440V458" marker-end="url(#ps-sch)" marker-start="url(#ps-sch)"/>
+    <path class="edge g-sch" d="M210 566H446" marker-end="url(#ps-sch)"/>
+    <path class="edge g-ib" d="M210 683H446" marker-end="url(#ps-ib)"/>
+    <path class="edge g-sch" d="M130 706V730H756V710" marker-end="url(#ps-sch)"/>
+    <path class="edge g-hw" d="M535 612V656"/>
+    <path class="edge g-img" d="M1064 440H1084V756H100V710" marker-end="url(#ps-img)"/>
+    <text class="band hi" x="20" y="24" text-anchor="start">SUPPLY CHAIN · FW IMAGE LIFECYCLE</text>
+    <text class="band hi" x="1080" y="24" text-anchor="end">TARGET ARCHITECTURE</text>
+    <text class="zone" x="445" y="41" text-anchor="middle">QUARANTINE · INTERNET-FACING</text>
+    <text class="band hi" x="20" y="124" text-anchor="start">CONTROL PLANE</text>
+    <text class="elabel" x="636" y="160" text-anchor="middle">SQL</text>
+    <text class="band hi" x="650" y="124" text-anchor="start">OBSERVABILITY</text>
+    <text class="elabel" x="958" y="226" text-anchor="start">alerts</text>
+    <text class="band hi" x="20" y="356" text-anchor="start">EACH SITE</text>
+    <text class="zone" x="800" y="627" text-anchor="middle">OUT-OF-BAND · BMC MANAGEMENT NETWORK</text>
+    <text class="zone" x="300" y="637" text-anchor="middle">IN-BAND · HOST NETWORK</text>
+    <text class="zone" x="490" y="395" text-anchor="middle">TEMPORAL WORKERS</text>
+    <text class="elabel" x="242" y="380" text-anchor="start">catalog · NetBox</text>
+    <text class="elabel" x="222" y="380" text-anchor="end">BMC credentials</text>
+    <text class="elabel" x="38" y="470" text-anchor="start">in-band steps</text>
+    <text class="elabel" x="780" y="504" text-anchor="middle">image, pushed with MultipartHttpPushUri</text>
+    <text class="elabel" x="497" y="518" text-anchor="end">Redfish: update · reset</text>
+    <text class="elabel" x="775" y="532" text-anchor="middle">SimpleUpdate</text>
+    <text class="elabel" x="628" y="418" text-anchor="middle">/metrics</text>
+    <text class="elabel" x="700" y="476" text-anchor="middle">events · BMC logs</text>
+    <text class="elabel" x="807" y="596" text-anchor="middle">BMC events · HTTPS POST</text>
+    <text class="elabel" x="138" y="515" text-anchor="start">maintenance mode</text>
+    <text class="elabel" x="330" y="562" text-anchor="middle">power · boot</text>
+    <text class="elabel" x="328" y="697" text-anchor="middle">SSH · mstflint, mlxup</text>
+    <text class="elabel" x="440" y="726" text-anchor="middle">drain / undrain</text>
+    <text class="elabel" x="543" y="642" text-anchor="start">manages</text>
+    <text class="elabel" x="1078" y="700" text-anchor="end">image, sha256 checked</text>
+    <text class="band" x="20" y="803">CONNECTIONS</text>
+    <path class="edge g-img" d="M150 797H172"/><text class="lbl" x="180" y="800">Images</text>
+    <path class="edge g-rf" d="M350 797H372"/><text class="lbl" x="380" y="800">Redfish (BMC)</text>
+    <path class="edge g-sch" d="M490 797H512"/><text class="lbl" x="520" y="800">Integrations</text>
+    <path class="edge g-wf" d="M620 797H642"/><text class="lbl" x="650" y="800">Workflow and state</text>
+    <path class="edge g-ib" d="M795 797H817"/><text class="lbl" x="825" y="800">In-band (SSH)</text>
+    <path class="edge g-inv" d="M150 817H172"/><text class="lbl" x="180" y="820">Inventory and catalog</text>
+    <path class="edge g-obs" d="M350 817H372"/><text class="lbl" x="380" y="820">Observability</text>
+    <path class="edge g-sec" d="M490 817H512"/><text class="lbl" x="520" y="820">Secrets</text>
+    <path class="edge g-hw" d="M620 817H642"/><text class="lbl" x="650" y="820">Hardware</text>
+    <path class="edge g-tmp" d="M795 817H817"/><text class="lbl" x="825" y="820">Temporal</text>
   </g>
 </svg>

@@ -1,4 +1,5 @@
 """Constants of the Redfish poller: what to crawl, how to read it, and table styling."""
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -82,6 +83,12 @@ TEMPORAL_CONFIG = REPO / "control" / "temporal" / "temporal.toml"
 # The task queues, one per worker (worker.py): only a site's rollout worker reaches its BMCs to write, its collect
 # worker to read; the ingest is the control plane's
 QUEUE, READ_QUEUE, INGEST_QUEUE = f"site-{SITE.name}", f"site-{SITE.name}-read", "ingest"
+# The build: the code a worker runs, its Python (not the commands', temporal_client_cli.py) and the pinned packages, as
+# sha256. Each worker is a Worker Deployment Version under this build ID (worker.py); make site-up gives it to the
+# workers too, so a change of the code recreates them. Not the SDK's default build ID: it hashes each module's top-level
+# bytecode only, which an edit inside a function leaves as it was
+BUILD = hashlib.sha256(b"".join(f.name.encode() + f.read_bytes() for f in sorted(REPO.glob("*.py")) + [
+    REPO / "requirements.txt"] if f.name != "temporal_client_cli.py")).hexdigest()[:12]
 SNAPSHOTS = SITE / "snapshots"  # the latest crawl of each host, read by the views
 PREVIOUS = SNAPSHOTS / "previous"  # the crawl before it, for the diff view
 DMTF = "https://redfish.dmtf.org/schemas/v1/"

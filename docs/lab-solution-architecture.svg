@@ -1,142 +1,149 @@
-<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The lab today, drawn on the production firmware-update system's layout: only what the lab implements is drawn, each part where the production system has it. Supply chain: control/ingest/download-fw-package.sh downloads the two newest GB200 NVL builds over HTTPS from OpenBMC's Jenkins, the lab's vendor channel; control/ingest/verify-fw-package.sh checks each package in the sandbox, a container with no network, a read-only root and no privileges: only an OpenBMC package's regular files, its signatures against OpenBMC's development key pinned in the repository, and its MANIFEST's machine; control/ingest/promote-store-fw-package.sh checks each listed package's sha256 again, uploads both into the approved store, a SeaweedFS bucket that serves as the source for cached copies and allows anonymous S3 reads only, records their sha256, approves the newer as is, and deletes the downloads. The ingest's scripts enforce the checks, not the store; there is no quarantine host and no lab test. Control plane: the make targets are the CLI, make approve the approval before each stage; no API yet; the workflow engine is Temporal, one workflow per pipeline, its UI on port 8233, its frontend on port 7233, with its own PostgreSQL as the engine store, where each workflow's history, timers and approvals are kept, so a pipeline resumes after a restart of its worker or of Temporal; the firmware catalog, baseline.yaml and images.yaml, and the inventory, NetBox, read by each service with its own read-only account, go to the rollout worker, which plans; the rollout state is PostgreSQL, each pipeline's plan, a lock per host and every event, which the rollout worker writes and Grafana reads over SQL with an account that may only read; the BMC logins are static, OpenBMC's public default set in the Makefile; no Vault. Each site: the rollout worker, Temporal's worker of the site (worker.py rollout, metrics on port 9301), is the site agent: it polls Temporal on port 7233 for its site's tasks, the plan and one activity per host, so the site only connects out; it fetches each image from the image cache, nginx over HTTPS on port 8443, which fetches it from the store on cache misses, and pushes it to the BMCs, ten emulated in QEMU, with update, tasks and reset over Redfish. Observability, metrics and events: the rollout worker sends every event of its pipelines to Loki on port 3100, POST /loki/api/v1/push; the collect worker, the only reader of the BMCs, runs the site's collect, a Temporal workflow every 5 minutes that reads every BMC's whole Redfish tree over one kept session, and serves its metrics on port 9101; the site's Prometheus agent scrapes it and the rollout worker every 10 seconds and pushes the samples to Prometheus on port 9090 (remote write), so the control plane never connects into the site; Prometheus scrapes GET /metrics from Temporal every 10 seconds; Grafana on port 3000 has Prometheus, Loki and the state database as its data sources. BMC events: make subscribe gives each lab BMC one EventService subscription, and the BMC posts each event to the site's event receiver, Vector on port 8088, behind the credentials the subscription carries; Vector writes one Loki line per event, job bmc-event. The collect also sends each BMC's new log entries to Loki, every 5 minutes. The dashed outlines' colours show where each section runs: blue for the control plane, with its supply chain and observability; amber for each site's management network.">
+<svg viewBox="0 0 1100 700" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The lab today, as README.md's system architecture describes it, on the layout of prod-solution-architecture.svg, the target: each part sits where the target has it, and a place left empty is a part the lab doesn't have: the quarantine, the lab test, a secrets store, provisioning and Alertmanager. The lab has no in-band tools, so its site is only the BMC management network, with no in-band runner, scheduler or hosts. Supply chain: control/ingest/download-fw-package.sh downloads the two newest GB200 NVL builds from OpenBMC's Jenkins; verify-fw-package.sh checks each in a sandbox container with no network against OpenBMC's public development key, pinned in the repository; once approved, promote-store-fw-package.sh uploads the image to the SeaweedFS store and writes the catalog. The ingest worker, a Temporal worker in the control plane, runs these steps as the Ingest workflow. Control plane: the firmware catalog is YAML in git, which NetBox pulls every minute to show it; the make targets are the CLI; Temporal is the workflow engine, with its own PostgreSQL; the rollout state database, PostgreSQL, keeps each pipeline's plan, a lock per host and every event: the rollout worker's activities read and write it, not Temporal, and make report and Grafana read it; the BMC logins are static, OpenBMC's public default. Each site: its Temporal workers, the rollout worker and the collect worker, take their tasks from Temporal, so the site only connects out, and read the catalog and NetBox. The rollout worker takes each image from the nginx image cache, which fills itself from the store, pushes it to the BMCs with Redfish's push update, a multipart POST to the UpdateService's MultipartHttpPushUri, then follows its task and resets the BMC. The BMCs are ten OpenBMC GB200 NVL BMCs emulated in QEMU. The collect worker reads every BMC over Redfish every 5 minutes. The site's Prometheus agent scrapes both workers' /metrics, the collect worker's BMC metrics and the rollout worker's Temporal SDK metrics, and remote-writes them to Prometheus, which also scrapes Temporal's own metrics. The workers send their events and the BMCs' log entries to Loki. Each BMC's EventService posts its events over HTTP, behind basic authentication, to the event receiver, Vector, which writes them to Loki. Prometheus, Loki and the state database are Grafana's data sources.">
   <style>
     .pl text { font-family: var(--mono, monospace); }
     .pl .bg { fill: var(--bg-deep, #050708); }
     .pl .box { fill: var(--surface, #0d1417); stroke: var(--line, #2a3538); }
-    .pl .name { fill: var(--fg, #e6f7fa); font-size: 12.5px; font-weight: 600; }
-    .pl .sub { fill: var(--dim, #6f8f97); font-size: 10px; }
-    .pl .band { fill: var(--dim, #6f8f97); font-size: 9.5px; letter-spacing: .14em; }
+    .pl .name { fill: var(--fg, #e6f7fa); font-size: 15px; font-weight: 600; }
+    .pl .sub { fill: var(--dim, #6f8f97); font-size: 12px; }
+    .pl .band { fill: var(--dim, #6f8f97); font-size: 11px; letter-spacing: .14em; }
     .pl .band.hi { fill: var(--teal, #00ffc8); }
-    .pl .lbl { fill: var(--dim, #6f8f97); font-size: 10px; }
+    .pl .lbl { fill: var(--dim, #6f8f97); font-size: 12px; }
+    .pl .zone { fill: var(--dim, #6f8f97); font-size: 11px; letter-spacing: .14em; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
     .pl .cut { fill: none; stroke: var(--line, #2a3538); stroke-width: 1; stroke-dasharray: 5 5; }
-    /* where a section runs: the planes' blue and amber in lab-stack.svg, muted so an outline doesn't read as a connection */
+    /* where a section runs: blue the control plane, with its supply chain and observability; amber each site;
+       purple the site's Temporal workers */
     .pl .cut.ctl { stroke: #476da2; }
     .pl .cut.site { stroke: #9e743c; }
-    /* a connection in its service's colour */
+    .pl .cut.group { stroke: #7c6aa8; }
+    /* a connection in its service's colour; the hardware link is the only solid one */
     .pl .edge { fill: none; stroke-width: 1.2; stroke-dasharray: 5 4; }
-    .pl .elabel { fill: var(--fg, #e6f7fa); font-size: 10px; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
+    .pl .edge.g-hw { stroke-dasharray: none; }
+    .pl .elabel { fill: var(--fg, #e6f7fa); font-size: 12px; paint-order: stroke; stroke: var(--bg-deep, #050708); stroke-width: 4px; stroke-linejoin: round; }
     .pl .g-img { stroke: #00ffc8; } .pl .bar.g-img { fill: #00ffc8; stroke: none; }
     .pl .g-rf { stroke: #ffb454; } .pl .bar.g-rf { fill: #ffb454; stroke: none; }
+    .pl .g-sch { stroke: #c9d1d9; } .pl .bar.g-sch { fill: #c9d1d9; stroke: none; }
     .pl .g-wf { stroke: #6ea8ff; } .pl .bar.g-wf { fill: #6ea8ff; stroke: none; }
+    .pl .g-tmp { stroke: #b48cff; } .pl .bar.g-tmp { fill: #b48cff; stroke: none; }
     .pl .g-inv { stroke: #7cc977; } .pl .bar.g-inv { fill: #7cc977; stroke: none; }
     .pl .g-obs { stroke: #ff5c8a; } .pl .bar.g-obs { fill: #ff5c8a; stroke: none; }
     .pl .g-sec { stroke: #e5c04a; } .pl .bar.g-sec { fill: #e5c04a; stroke: none; }
-    /* motion: a connection's dashes run the way it points */
+    .pl .g-hw { stroke: #6f8f97; } .pl .bar.g-hw { fill: #6f8f97; stroke: none; }
+    .pl .g-ib { stroke: #f78c6c; } .pl .bar.g-ib { fill: #f78c6c; stroke: none; }
+    /* motion: a connection's dashes run the way it points; the hardware link stays still */
     @keyframes pl-flow { to { stroke-dashoffset: -18; } }
     .pl .edge { animation: pl-flow 1.2s linear infinite; }
+    .pl .edge.g-hw { animation: none; }
     @media (prefers-reduced-motion: reduce) { .pl .edge { animation: none; } }
   </style>
   <defs>
     <marker id="pl-img" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #00ffc8"/></marker>
     <marker id="pl-rf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ffb454"/></marker>
+    <marker id="pl-sch" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #c9d1d9"/></marker>
     <marker id="pl-wf" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #6ea8ff"/></marker>
+    <marker id="pl-tmp" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #b48cff"/></marker>
     <marker id="pl-inv" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #7cc977"/></marker>
     <marker id="pl-obs" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #ff5c8a"/></marker>
     <marker id="pl-sec" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #e5c04a"/></marker>
+    <marker id="pl-ib" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" style="fill: #f78c6c"/></marker>
   </defs>
   <g class="pl">
-    <rect class="bg" x="0" y="0" width="900" height="600" rx="12"/>
-    <!-- every box sits where prod-solution-architecture.svg has it; a part the lab doesn't have leaves its place empty -->
-    <text class="band hi" x="880" y="24" text-anchor="end">THE LAB TODAY</text>
-    <text class="band hi" x="20" y="24">SUPPLY CHAIN · FW IMAGE LIFECYCLE · THE INGEST WORKFLOW, APPROVED BEFORE THE PROMOTION</text>
-    <rect class="cut ctl" x="20" y="30" width="860" height="74" rx="10"/>
-    <!-- no quarantine host: the download runs on the control host; the lab test's place stays empty -->
-    <rect class="box" x="40" y="44" width="150" height="46" rx="8"/><rect class="bar g-img" x="40" y="52" width="3" height="30" rx="1.5"/>
-    <text class="name" x="115" y="64" text-anchor="middle">Vendor downloads</text><text class="sub" x="115" y="80" text-anchor="middle">OpenBMC Jenkins</text>
-    <rect class="box" x="205" y="44" width="150" height="46" rx="8"/><rect class="bar g-img" x="205" y="52" width="3" height="30" rx="1.5"/>
-    <text class="name" x="280" y="64" text-anchor="middle">Fetch</text><text class="sub" x="280" y="80" text-anchor="middle">download-fw-package.sh</text>
-    <rect class="box" x="370" y="44" width="150" height="46" rx="8"/><rect class="bar g-img" x="370" y="52" width="3" height="30" rx="1.5"/>
-    <text class="name" x="445" y="64" text-anchor="middle">Sandbox</text><text class="sub" x="445" y="80" text-anchor="middle">verify-fw-package.sh</text>
-    <rect class="box" x="700" y="44" width="160" height="46" rx="8"/><rect class="bar g-img" x="700" y="52" width="3" height="30" rx="1.5"/>
-    <text class="name" x="780" y="64" text-anchor="middle">Approved store</text><text class="sub" x="780" y="80" text-anchor="middle">SeaweedFS bucket</text>
-    <path class="edge g-img" d="M190 67H201" marker-end="url(#pl-img)"/>
-    <path class="edge g-img" d="M355 67H366" marker-end="url(#pl-img)"/>
-    <path class="edge g-img" d="M520 67H696" marker-end="url(#pl-img)"/>
-    <text class="elabel" x="608" y="62" text-anchor="middle">promote-store-fw-package.sh</text>
-    <text class="elabel" x="608" y="82" text-anchor="middle">pinned: public dev key</text>
-    <text class="band hi" x="20" y="124">CONTROL PLANE</text>
-    <rect class="cut ctl" x="20" y="130" width="610" height="200" rx="10"/>
-    <rect class="box" x="40" y="140" width="170" height="46" rx="8"/><rect class="bar g-wf" x="40" y="148" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="160" text-anchor="middle">Rollout CLI</text><text class="sub" x="125" y="176" text-anchor="middle">make · approve each stage</text>
+    <rect class="bg" x="0" y="0" width="1100" height="700" rx="12"/>
+    <!-- the layout of prod-solution-architecture.svg: each part at the same place in both, a part the lab doesn't have left empty -->
+    <rect class="cut ctl" x="20" y="30" width="1060" height="74" rx="10"/>
+    <rect class="cut ctl" x="20" y="130" width="600" height="200" rx="10"/>
+    <rect class="cut ctl" x="650" y="130" width="430" height="200" rx="10"/>
+    <rect class="cut site" x="20" y="362" width="1060" height="268" rx="10"/>
+    <rect class="cut group" x="250" y="392" width="340" height="74" rx="8"/>
+    <rect class="box" x="40" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="40" y="52" width="3" height="30" rx="1.5"/>
+    <text class="name" x="130" y="64" text-anchor="middle">Vendor downloads</text><text class="sub" x="130" y="80" text-anchor="middle">OpenBMC Jenkins</text>
+    <rect class="box" x="250" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="250" y="52" width="3" height="30" rx="1.5"/>
+    <text class="name" x="340" y="72" text-anchor="middle">Fetch</text>
+    <rect class="box" x="460" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="460" y="52" width="3" height="30" rx="1.5"/>
+    <text class="name" x="550" y="72" text-anchor="middle">Sandbox</text>
+    <rect class="box" x="880" y="44" width="180" height="46" rx="8"/><rect class="bar g-img" x="880" y="52" width="3" height="30" rx="1.5"/>
+    <text class="name" x="970" y="64" text-anchor="middle">Approved store</text><text class="sub" x="970" y="80" text-anchor="middle">SeaweedFS</text>
+    <rect class="box" x="40" y="140" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="125" y="160" text-anchor="middle">Firmware catalog</text><text class="sub" x="125" y="176" text-anchor="middle">YAML in git</text>
     <rect class="box" x="40" y="206" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="226" text-anchor="middle">Firmware catalog</text><text class="sub" x="125" y="242" text-anchor="middle">baseline · images.yaml</text>
-    <rect class="box" x="40" y="266" width="170" height="46" rx="8"/><rect class="bar g-inv" x="40" y="274" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="286" text-anchor="middle">Inventory / CMDB</text><text class="sub" x="125" y="302" text-anchor="middle">NetBox · 127.0.0.1:8000</text>
-    <rect class="box" x="260" y="206" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="226" text-anchor="middle">Workflow engine</text><text class="sub" x="345" y="242" text-anchor="middle">Temporal · UI :8233</text>
-    <!-- Temporal's own PostgreSQL: where each pipeline's workflow is, its history, timers and approvals -->
-    <rect class="box" x="260" y="140" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="148" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="160" text-anchor="middle">Engine store</text><text class="sub" x="345" y="176" text-anchor="middle">Temporal's PostgreSQL</text>
-    <path class="edge g-wf" d="M345 190V202" marker-end="url(#pl-wf)" marker-start="url(#pl-wf)"/>
-    <rect class="box" x="450" y="206" width="170" height="46" rx="8"/><rect class="bar g-wf" x="450" y="214" width="3" height="30" rx="1.5"/>
-    <text class="name" x="535" y="226" text-anchor="middle">Rollout state</text><text class="sub" x="535" y="242" text-anchor="middle">plans · locks · events</text>
-    <rect class="box" x="450" y="266" width="170" height="46" rx="8"/><rect class="bar g-sec" x="450" y="274" width="3" height="30" rx="1.5"/>
-    <text class="name" x="535" y="286" text-anchor="middle">Secrets</text><text class="sub" x="535" y="302" text-anchor="middle">static logins · no Vault</text>
-    <path class="edge g-wf" d="M210 163H235V218H256" marker-end="url(#pl-wf)"/>
-    <!-- the plan, in the worker: the catalog's files and NetBox's devices, with the worker's read-only account -->
-    <path class="edge g-inv" d="M210 229H222V376H296V386" marker-end="url(#pl-inv)"/>
-    <path class="edge g-inv" d="M210 289H222"/>
-    <text class="elabel" x="216" y="372" text-anchor="end">the plan: catalog · NetBox</text>
-    <!-- the worker keeps each pipeline's plan, its events and its hosts' locks in the state database -->
-    <path class="edge g-wf" d="M430 400H440V240H446" marker-end="url(#pl-wf)"/>
-    <text class="elabel" x="446" y="324" text-anchor="start">plans · events · locks</text>
-    <!-- Prometheus scrapes Temporal's own metrics -->
-    <path class="edge g-obs" d="M430 214H437V196H634V224H662" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="535" y="192" text-anchor="middle">GET /metrics · 10 s</text>
-    <!-- Grafana reads the rollout state over SQL, with an account that may only read -->
-    <path class="edge g-wf" d="M620 240H626V340H776V324" marker-end="url(#pl-wf)"/>
-    <text class="elabel" x="660" y="354">SQL, reads only</text>
-    <text class="band hi" x="650" y="124">OBSERVABILITY</text>
-    <rect class="cut ctl" x="650" y="130" width="230" height="200" rx="10"/>
-    <rect class="box" x="666" y="140" width="198" height="40" rx="8"/><rect class="bar g-obs" x="666" y="146" width="3" height="28" rx="1.5"/>
-    <text class="name" x="765" y="156" text-anchor="middle">Loki</text><text class="sub" x="765" y="171" text-anchor="middle">:3100 · events, logs</text>
-    <rect class="box" x="666" y="214" width="198" height="40" rx="8"/><rect class="bar g-obs" x="666" y="220" width="3" height="28" rx="1.5"/>
-    <text class="name" x="765" y="230" text-anchor="middle">Prometheus</text><text class="sub" x="765" y="245" text-anchor="middle">:9090</text>
-    <rect class="box" x="666" y="280" width="198" height="40" rx="8"/><rect class="bar g-obs" x="666" y="286" width="3" height="28" rx="1.5"/>
-    <text class="name" x="765" y="296" text-anchor="middle">Grafana</text><text class="sub" x="765" y="311" text-anchor="middle">:3000 · Prometheus, Loki, SQL</text>
-    <!-- Metrics: Prometheus to Grafana. Events: Loki directly to Grafana. -->
-    <path class="edge g-obs" d="M690 254V276" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="698" y="270">PromQL</text>
-    <path class="edge g-obs" d="M846 180V190H878V266H846V276" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="800" y="270">LogQL</text>
-    <text class="band hi" x="20" y="356">EACH SITE</text>
-    <rect class="cut site" x="20" y="362" width="860" height="170" rx="10"/>
-    <rect class="box" x="260" y="390" width="170" height="46" rx="8"/><rect class="bar g-wf" x="260" y="398" width="3" height="30" rx="1.5"/>
-    <text class="name" x="345" y="410" text-anchor="middle">Rollout worker</text><text class="sub" x="345" y="426" text-anchor="middle">Temporal worker · :9301</text>
-    <rect class="box" x="666" y="390" width="198" height="46" rx="8"/><rect class="bar g-img" x="666" y="398" width="3" height="30" rx="1.5"/>
-    <text class="name" x="765" y="410" text-anchor="middle">Image cache</text><text class="sub" x="765" y="426" text-anchor="middle">nginx · HTTPS :8443</text>
-    <rect class="box" x="450" y="470" width="170" height="46" rx="8"/><rect class="bar g-rf" x="450" y="478" width="3" height="30" rx="1.5"/>
-    <text class="name" x="535" y="490" text-anchor="middle">BMCs</text><text class="sub" x="535" y="506" text-anchor="middle">10 emulated in QEMU</text>
-    <rect class="box" x="666" y="470" width="198" height="46" rx="8"/><rect class="bar g-obs" x="666" y="478" width="3" height="30" rx="1.5"/>
-    <text class="name" x="765" y="490" text-anchor="middle">collect worker + agent</text><text class="sub" x="765" y="506" text-anchor="middle">:9101 · a collect every 5 min</text>
-    <!-- the event receiver: each BMC's EventService subscription posts its events to Vector, which writes them to Loki -->
-    <rect class="box" x="40" y="470" width="170" height="46" rx="8"/><rect class="bar g-obs" x="40" y="478" width="3" height="30" rx="1.5"/>
-    <text class="name" x="125" y="490" text-anchor="middle">Event receiver</text><text class="sub" x="125" y="506" text-anchor="middle">Vector · :8088 · auth</text>
-    <path class="edge g-rf" d="M450 493H214" marker-end="url(#pl-rf)"/>
-    <text class="elabel" x="330" y="488" text-anchor="middle">EventService: POST /events</text>
-    <path class="edge g-obs" d="M125 470V348H640V190H816V184" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="133" y="414">events → Loki</text>
-    <path class="edge g-wf" d="M345 252V386" marker-end="url(#pl-wf)"/>
-    <text class="elabel" x="338" y="300" text-anchor="end">tasks, polled · :7233</text>
-    <path class="edge g-sec" d="M530 312V372H400V386" marker-end="url(#pl-sec)"/>
-    <text class="elabel" x="465" y="367" text-anchor="middle">static login</text>
-    <path class="edge g-img" d="M860 67H872V413H868" marker-end="url(#pl-img)"/>
-    <text class="elabel" x="866" y="381" text-anchor="end">fetch on miss, cache</text>
-    <path class="edge g-rf" d="M345 436V458H530V466" marker-end="url(#pl-rf)"/>
-    <text class="elabel" x="438" y="454" text-anchor="middle">Redfish: update · tasks · reset</text>
-    <path class="edge g-img" d="M666 431H434" marker-end="url(#pl-img)"/>
-    <text class="elabel" x="548" y="427" text-anchor="middle">file, to push it</text>
-    <path class="edge g-obs" d="M430 413H640V190H816V184" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="535" y="409" text-anchor="middle">POST /loki/api/v1/push</text>
-    <path class="edge g-rf" d="M620 493H662" marker-end="url(#pl-rf)"/>
-    <path class="edge g-obs" d="M690 470V452H648V234H662" marker-end="url(#pl-obs)"/>
-    <text class="elabel" x="698" y="462">remote write · 10 s</text>
-    <text class="band" x="20" y="560">CONNECTIONS</text>
-    <path class="edge g-img" d="M150 557H172"/><text class="lbl" x="180" y="560">Images</text>
-    <path class="edge g-rf" d="M335 557H357"/><text class="lbl" x="365" y="560">Redfish (BMC)</text>
-    <path class="edge g-wf" d="M520 557H542"/><text class="lbl" x="550" y="560">Workflow and state</text>
-    <path class="edge g-inv" d="M150 577H172"/><text class="lbl" x="180" y="580">Inventory and catalog</text>
-    <path class="edge g-obs" d="M335 577H357"/><text class="lbl" x="365" y="580">Observability</text>
-    <path class="edge g-sec" d="M520 577H542"/><text class="lbl" x="550" y="580">Secrets</text>
+    <text class="name" x="125" y="226" text-anchor="middle">Inventory / CMDB</text><text class="sub" x="125" y="242" text-anchor="middle">NetBox</text>
+    <rect class="box" x="260" y="140" width="170" height="46" rx="8"/><rect class="bar g-tmp" x="260" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="345" y="160" text-anchor="middle">Ingest worker</text><text class="sub" x="345" y="176" text-anchor="middle">Temporal worker</text>
+    <rect class="box" x="260" y="266" width="170" height="46" rx="8"/><rect class="bar g-tmp" x="260" y="274" width="3" height="30" rx="1.5"/>
+    <text class="name" x="345" y="286" text-anchor="middle">Engine store</text><text class="sub" x="345" y="302" text-anchor="middle">PostgreSQL</text>
+    <rect class="box" x="450" y="140" width="160" height="46" rx="8"/><rect class="bar g-wf" x="450" y="148" width="3" height="30" rx="1.5"/>
+    <text class="name" x="530" y="160" text-anchor="middle">Rollout state DB</text><text class="sub" x="530" y="176" text-anchor="middle">PostgreSQL</text>
+    <rect class="box" x="450" y="206" width="160" height="46" rx="8"/><rect class="bar g-wf" x="450" y="214" width="3" height="30" rx="1.5"/>
+    <text class="name" x="530" y="226" text-anchor="middle">Rollout CLI</text><text class="sub" x="530" y="242" text-anchor="middle">make</text>
+    <rect class="box" x="450" y="266" width="160" height="46" rx="8"/><rect class="bar g-tmp" x="450" y="274" width="3" height="30" rx="1.5"/>
+    <text class="name" x="530" y="286" text-anchor="middle">Workflow engine</text><text class="sub" x="530" y="302" text-anchor="middle">Temporal</text>
+    <rect class="box" x="666" y="146" width="180" height="46" rx="8"/><rect class="bar g-obs" x="666" y="154" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="174" text-anchor="middle">Grafana</text>
+    <rect class="box" x="666" y="256" width="180" height="46" rx="8"/><rect class="bar g-obs" x="666" y="264" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="284" text-anchor="middle">Prometheus</text>
+    <rect class="box" x="884" y="256" width="180" height="46" rx="8"/><rect class="bar g-obs" x="884" y="264" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="284" text-anchor="middle">Loki</text>
+    <rect class="box" x="260" y="408" width="150" height="46" rx="8"/><rect class="bar g-tmp" x="260" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="335" y="436" text-anchor="middle">Collect worker</text>
+    <rect class="box" x="430" y="408" width="150" height="46" rx="8"/><rect class="bar g-tmp" x="430" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="505" y="436" text-anchor="middle">Rollout worker</text>
+    <rect class="box" x="666" y="408" width="180" height="46" rx="8"/><rect class="bar g-obs" x="666" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="756" y="436" text-anchor="middle">Prometheus agent</text>
+    <rect class="box" x="884" y="408" width="180" height="46" rx="8"/><rect class="bar g-img" x="884" y="416" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="428" text-anchor="middle">Image cache</text><text class="sub" x="974" y="444" text-anchor="middle">nginx</text>
+    <rect class="box" x="450" y="530" width="170" height="82" rx="8"/><rect class="bar g-rf" x="450" y="538" width="3" height="66" rx="1.5"/>
+    <text class="name" x="535" y="549" text-anchor="middle">BMCs</text><text class="sub" x="535" y="564" text-anchor="middle">OpenBMC in QEMU</text>
+    <rect class="box" x="462" y="572" width="146" height="28" rx="6"/><rect class="bar g-obs" x="462" y="578" width="3" height="16" rx="1.5"/>
+    <text class="name" x="535" y="591" text-anchor="middle">EventService</text>
+    <rect class="box" x="884" y="530" width="180" height="46" rx="8"/><rect class="bar g-obs" x="884" y="538" width="3" height="30" rx="1.5"/>
+    <text class="name" x="974" y="550" text-anchor="middle">Event receiver</text><text class="sub" x="974" y="566" text-anchor="middle">Vector</text>
+    <path class="edge g-img" d="M220 67H246" marker-end="url(#pl-img)"/>
+    <path class="edge g-img" d="M430 67H456" marker-end="url(#pl-img)"/>
+    <path class="edge g-img" d="M640 67H876" marker-end="url(#pl-img)"/>
+    <path class="edge g-inv" d="M260 158H214" marker-end="url(#pl-inv)"/>
+    <path class="edge g-tmp" d="M345 140V108" marker-end="url(#pl-tmp)"/>
+    <path class="edge g-inv" d="M125 186V202" marker-end="url(#pl-inv)"/>
+    <path class="edge g-tmp" d="M430 289H446" marker-end="url(#pl-tmp)" marker-start="url(#pl-tmp)"/>
+    <path class="edge g-tmp" d="M460 266V259H345V190" marker-end="url(#pl-tmp)"/>
+    <path class="edge g-wf" d="M530 252V262" marker-end="url(#pl-wf)"/>
+    <path class="edge g-wf" d="M530 186V202" marker-end="url(#pl-wf)"/>
+    <path class="edge g-obs" d="M610 289H662" marker-end="url(#pl-obs)"/>
+    <path class="edge g-wf" d="M610 165H662" marker-end="url(#pl-wf)"/>
+    <path class="edge g-obs" d="M756 256V196" marker-end="url(#pl-obs)"/>
+    <path class="edge g-obs" d="M900 256V224H820V196" marker-end="url(#pl-obs)"/>
+    <path class="edge g-inv" d="M210 175H236V420H246" marker-end="url(#pl-inv)"/>
+    <path class="edge g-inv" d="M210 229H236" marker-end="url(#pl-inv)"/>
+    <path class="edge g-tmp" d="M460 312V342H420V388" marker-end="url(#pl-tmp)"/>
+    <path class="edge g-wf" d="M610 175H630V372H560V404" marker-end="url(#pl-wf)" marker-start="url(#pl-wf)"/>
+    <path class="edge g-img" d="M1060 67H1092V431H1068" marker-end="url(#pl-img)"/>
+    <path class="edge g-img" d="M900 454V490H560V458" marker-end="url(#pl-img)"/>
+    <path class="edge g-rf" d="M505 454V526" marker-end="url(#pl-rf)" marker-start="url(#pl-rf)"/>
+    <path class="edge g-rf" d="M450 540H300V458" marker-end="url(#pl-rf)"/>
+    <path class="edge g-obs" d="M590 424H662" marker-end="url(#pl-obs)"/>
+    <path class="edge g-obs" d="M756 408V306" marker-end="url(#pl-obs)"/>
+    <path class="edge g-obs" d="M590 462H865V279H880" marker-end="url(#pl-obs)"/>
+    <path class="edge g-obs" d="M608 586H640V600H974V580" marker-end="url(#pl-obs)"/>
+    <path class="edge g-obs" d="M884 553H865V462" marker-end="url(#pl-obs)"/>
+    <text class="band hi" x="20" y="24" text-anchor="start">SUPPLY CHAIN · FW IMAGE LIFECYCLE</text>
+    <text class="band hi" x="1080" y="24" text-anchor="end">THE LAB TODAY</text>
+    <text class="elabel" x="760" y="62" text-anchor="middle">promote</text>
+    <text class="elabel" x="760" y="82" text-anchor="middle">pinned: public dev key</text>
+    <text class="band hi" x="20" y="124" text-anchor="start">CONTROL PLANE</text>
+    <text class="elabel" x="636" y="160" text-anchor="middle">SQL</text>
+    <text class="band hi" x="650" y="124" text-anchor="start">OBSERVABILITY</text>
+    <text class="band hi" x="20" y="356" text-anchor="start">EACH SITE</text>
+    <text class="zone" x="490" y="395" text-anchor="middle">TEMPORAL WORKERS</text>
+    <text class="elabel" x="242" y="380" text-anchor="start">catalog · NetBox</text>
+    <text class="elabel" x="780" y="504" text-anchor="middle">image, pushed with MultipartHttpPushUri</text>
+    <text class="elabel" x="497" y="518" text-anchor="end">Redfish: update · reset</text>
+    <text class="elabel" x="628" y="418" text-anchor="middle">/metrics</text>
+    <text class="elabel" x="700" y="476" text-anchor="middle">events · BMC logs</text>
+    <text class="elabel" x="807" y="596" text-anchor="middle">BMC events · HTTP POST</text>
+    <text class="band" x="20" y="663">CONNECTIONS</text>
+    <path class="edge g-img" d="M150 657H172"/><text class="lbl" x="180" y="660">Images</text>
+    <path class="edge g-rf" d="M350 657H372"/><text class="lbl" x="380" y="660">Redfish (BMC)</text>
+    <path class="edge g-wf" d="M620 657H642"/><text class="lbl" x="650" y="660">Workflow and state</text>
+    <path class="edge g-inv" d="M150 677H172"/><text class="lbl" x="180" y="680">Inventory and catalog</text>
+    <path class="edge g-obs" d="M350 677H372"/><text class="lbl" x="380" y="680">Observability</text>
+    <path class="edge g-tmp" d="M795 677H817"/><text class="lbl" x="825" y="680">Temporal</text>
   </g>
 </svg>

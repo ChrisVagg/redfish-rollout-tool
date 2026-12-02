@@ -19,7 +19,10 @@ The prod site's collect, the views, `make plan` and `make dry-run` with `SITE=pr
   versions running now, so every host has a way back; served from the site's HTTPS cache (`IMAGE_CACHE`).
 - **Run**: start prod's rollout worker for the window only, `make site-up SITE=prod COMPOSE_PROFILES=rollout` (it
   takes the BMC accounts from `prod/.env`), then `SITE=prod venv/bin/python temporal_client_cli.py start "Manager (BMC)"` and
-  `approve`, never the Makefile's `update`, with `ROLLOUT_ACTOR` naming who authorized it. Stop the worker after.
+  `approve`, never the Makefile's `update`, with `ROLLOUT_ACTOR` naming who authorized it and `STATE_DB` as the
+  Makefile sets it (`DB`), as both print the pipeline's report from the state database. Stop the worker after.
+- **Catalog**: plan from a committed `baseline.yaml` and `images.yaml`: outside the lab a stage refuses a plan made
+  from a file git didn't have as it was, as its commit is its approval.
 
 The rollout order: rings (the lab, then internal and spare nodes, then production region by region), one component
 per pipeline (the BMC first, as it carries the other updates, then BIOS, then the rest), and production's policy:
@@ -42,7 +45,7 @@ The BMC stays the only truth about what runs: a host is read again over Redfish 
 | Inventory | NetBox or Nautobot, SSO, backed up | NetBox, a read-only account per service |
 | API, approval | an approval before each stage, by an authenticated person | Temporal Updates through `make approve`; who approved is a claim: no authorizer, any client on 127.0.0.1 |
 | Workflow engine | Temporal: resumes after a crash, an authorizer (mTLS or JWT), a namespace per environment | Temporal 1.32 in the control plane, one workflow per pipeline; no authorizer; its UI without write actions |
-| Rollout state | PostgreSQL for every site, the gate as a query, partitioned retention | PostgreSQL: plans, locks, append-only events, no retention; Temporal: each workflow, 30 days after it closes |
+| Rollout state | PostgreSQL for every site, the gate as a query, partitioned retention | PostgreSQL: plans, locks, append-only events, no retention; Temporal: a pipeline, 30 days after it closes; a collect, in its own namespace, 12 hours |
 | Site agent | long-lived, one per site, its own `/metrics` | the rollout worker, long-lived, its `/metrics` through the site's agent; the lab only |
 | Scheduler | Slurm or Kubernetes, through a validated integration | hooks, none configured |
 | Provisioning | Ironic or Metal3 owns each host's power, boot and reinstall. The rollout either takes the host from it (Ironic maintenance mode, Metal3's detached annotation) before taking its lock and gives it back after, or hands it the update (`HostFirmwareComponents`, an Ironic service step). Never two actors on one BMC: a power sync during the update's reset, or a reinstall mid-flash | none: the rollout is the only actor on a BMC |
@@ -53,6 +56,9 @@ The BMC stays the only truth about what runs: a host is read again over Redfish 
 
 ## Then, for a fleet
 
+- **Firmware beyond the BMC**: BIOS, NICs and InfiniBand HCAs, GPUs, PSUs, CPLDs. The plan already reads every
+  firmware inventory row and its update targets, and the order is the BMC first, then BIOS; only the BMC has been
+  updated end to end. A BIOS update restarts the host, so it needs the scheduler's drain. Firmware Redfish doesn't
   reach (ConnectX through `mstflint` or `mlxup` in the OS) needs the in-band step on the same pipeline
   ([out-of-band and in-band](redfish.md#out-of-band-and-in-band-updates-one-pipeline)).
 - **The scheduler**: a validated drain and undrain through Slurm or Kubernetes, for every update that restarts the

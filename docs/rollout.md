@@ -21,20 +21,13 @@ A pipeline is one Temporal workflow ([workflows.py](../workflows.py)), for one f
 `make plan` and `make dry-run` make the plan alone, read-only, with no plan saved and no pipeline: a standalone Temporal
 activity, `plan_view`, with no workflow around it, in the site's collect worker, so they work on prod too. Its view
 goes into `<site>/reports/plan.txt` (printed), `plan.json` and `plan.html`. From Temporal's CLI instead, `make temporal`
-runs it on the rollout namespace, its input only the options wanted, its result the plan's summary line and its files;
-the UI lists each run under Activities, with its input and result (http://127.0.0.1:8233/namespaces/rollout/activities):
+runs it in the collect namespace, its input only the options wanted, its result the plan's summary line and its files;
+the UI lists each run under Activities, with its input and result (http://127.0.0.1:8233/namespaces/collect/activities):
 
 ```sh
-make temporal ARGS='activity execute --type plan_view --task-queue site-lab-read --activity-id plan-lab-1 --start-to-close-timeout 30m --input "{\"component\": \"Manager (BMC)\", \"allow_downgrade\": true}"'
-make temporal ARGS="activity list"
+make temporal ARGS='activity execute --namespace collect --type plan_view --task-queue site-lab-read --activity-id plan-lab-1 --start-to-close-timeout 30m --input "{\"component\": \"Manager (BMC)\", \"allow_downgrade\": true}"'
+make temporal ARGS="activity list --namespace collect"
 ```
-
-**Drift starts a pipeline (the lab).** Each collect ends with `drift_pipeline`: from the snapshots it just wrote, the
-first component some hosts don't run the baseline of (the BMC before the BIOS), and those hosts. The collect starts a
-pipeline for them as a child workflow on the rollout worker's task queue, which outlives the collect. It plans, then
-waits for `make approve` like any pipeline: nothing touches a BMC without a person. None starts while a pipeline of the
-site runs or started in the last day, so a drift left unapproved, or one a pipeline couldn't fix, isn't started again
-every 5 minutes. Prod's collect worker has no `DRIFT_PIPELINES`, so it never starts one.
 
 `make update` and `make approve` follow the pipeline until it waits for a person or ends, then print its report.
 Temporal keeps where each pipeline is, so a restart of the worker or of Temporal doesn't stop it: the workflow goes on
@@ -73,14 +66,18 @@ report's `left_out` lists the rest.
   report says REFUSED and why, and no host is touched.
 - At the stage's end the locks go back, except a `needs_attention` host's. Locks never expire; `make state` shows
   them. `make unlock HOST=...` releases one: a standalone activity on the rollout worker deletes the lock and adds an
-  `unlock released` event with who did it, in one transaction, so the host's report ends with its release.
-- A host's activity is never retried: a push or a reset isn't re-sent blindly. A worker lost mid-update (killed, its
-  machine down) stops its heartbeat; a minute later, once a worker runs again, the workflow records the host
-  `needs_attention`, keeps its lock and halts the gate. On the lab, the worker killed 20 s into bmc1's push and
+  `unlock released` event with who did it, in one transaction, so the host's report ends with its release. It refuses
+  a host whose pipeline still runs on it, as that pipeline may be updating it or about to, unless the pipeline left
+  it `needs_attention`.
+- A host's step that writes is never retried: a push or a reset isn't re-sent blindly. A worker lost during one
+  (killed, its machine down) stops its heartbeat; a minute later, once a worker runs again, the host's workflow records
+  it `needs_attention`, keeps its lock and halts the gate. A worker lost during a step that only reads (the wait while
+  the BMC reboots, the post-check) costs nothing: the step runs again. On the lab, the worker killed 20 s into bmc1's push and
   started 87 s later: within a second bmc1 was `needs_attention`, the canary halted, its lock kept, and the BMC still
   ran its old build with no task. `docker stop` on the worker lets the hosts under way finish first, for up to an hour.
-- `make cancel` stops cleanly: a signal to the workflow; the wave running finishes, a soak under way ends without its
-  check, no wave starts after it, the locks go back, and the report says CANCELLED and who asked.
+- `make cancel` stops cleanly: a Temporal Update to the workflow, refused when the pipeline was cancelled already or
+  has ended; no host starts after it, the hosts under way finish, a soak under way ends without its check, the locks
+  go back, and the report says CANCELLED and who asked.
 - Every event goes into `events`: the record. The rollout's account may insert rows, never change or delete one.
   While the database is down a host's events wait, and 30 s later they go in, in order, on a new connection; a host
   doesn't end until its events are in. The workflow's own events (approvals, gates, a cancel) are retried by
@@ -141,10 +138,50 @@ the fleet is on two builds, and the report says which host runs which.
 ## The rollout in Temporal
 
 A pipeline is a workflow in Temporal, a service of the control plane; each site's worker runs it and its activities,
-and connects out to Temporal, so the site still accepts no connection. The per-host steps and their Redfish code are
-`rollout.py`'s, one activity per host.
+and connects out to Temporal, so the site still accepts no connection. Each host of a wave is a workflow of its own,
+`HostUpdate`, a child of the pipeline's on the same task queue, its ID `<host>@<task queue>`: its history is the host's
+steps, one after another, each an activity whose Redfish code is `rollout.py`'s.
 
-![Temporal: the server, its schedules and task queues in the control plane; the ingest worker; each site's rollout and collect workers, with their workflows and activities](temporal-architecture.svg)
+| Step (activity) | `rollout.py` | Writes to the BMC | Retried |
+|---|---|---|---|
+| `host_preflight` | `preflight_host`: read, pre-flight, the plan's identity | no | 3 tries |
+| `host_drain` | `drain_host`: the drain, later the undrain | the scheduler | never |
+| `host_update` | `push_update`: read again, push or pull, the Task, StartUpdate | yes | never |
+| `host_reset` | `send_reset`: the reset | yes | never |
+| `host_wait` | `wait_reset`: until the BMC or the system is back | no | 3 tries |
+| `host_post_check` | `post_flight`: the post-check | no | 3 tries |
+| `host_done` | `end_host`: the version running now, the end | no | 3 tries |
+
+The workflow holds only the order and the decisions: drain or not, roll back with the version from before, leave the
+host for a person. A step that writes runs once, as a push or a reset isn't re-sent blindly; one that only reads runs
+again when its worker was lost, so a worker restarted while a BMC reboots fails nothing. Temporal starts no second
+workflow with a running one's ID, so two pipelines can't update one host at once even past the locks; the pipeline's
+end abandons a host's workflow rather than terminating it, so a terminated pipeline never cuts a host mid-flash, and
+`make unlock` keeps a host whose workflow still runs.
+
+What Temporal's UI (http://127.0.0.1:8233, read-only) shows of it, on the lab. A pipeline's hosts, each its own
+workflow, under its **Relationships**:
+
+![Temporal UI · a pipeline's Relationships: the pipeline and its ten host workflows, 127.1.0.1@site-lab to 127.1.0.10@site-lab, each completed](temporal/pipeline-hosts.png)
+
+A host's **Event History**, compact: a line per step, its attempt and its result. This is the canary of
+`make fault SCENARIO=unhealthy` with its rollout worker killed (`docker kill`) 60 s into `host_wait`: Temporal ran the
+wait again (attempt 2) on the restarted worker once the heartbeat had been missing for a minute, and the host went on:
+the injected post-check failure, the rollback's update, reset, wait and post-check, `rolled_back`.
+
+![Temporal UI · the compact event history of 127.1.0.1@site-lab: host_preflight, host_update, host_reset, host_wait attempt 2 "BMC back after 51s", host_post_check false "post-check failed (injected fault)", record, the rollback's host_update, host_reset, host_wait "BMC back after 173s", host_post_check true "rollback post-check passed", record, record, host_done](temporal/host-steps.png)
+
+While a host's update runs, its **Pending Activities** say which step is under way and whether its worker is alive:
+the attempt (of 3 for a read, 1 for a write), the last heartbeat, which a step sends every 10 s, and the worker. A
+heartbeat older than a minute fails the attempt.
+
+![Temporal UI · the pending activity of a running host workflow: host_wait, started, attempt 1 of 3 with 2 remaining, its last heartbeat ten seconds after it started, the worker that runs it](temporal/host-pending.png)
+
+The ID is the host's, so every update a BMC has had, across pipelines, is one search: `WorkflowId = '127.1.0.1@site-lab'`.
+
+![Temporal UI · the workflows with ID 127.1.0.1@site-lab: one HostUpdate run per pipeline that reached this BMC, each completed, with its start and end](temporal/host-updates.png)
+
+![Temporal: one server in the control plane, two namespaces (rollout, 30 days: Rollout, HostUpdate, Subscribe, Ingest, the Updates approve and stop; collect, 12 h: Collect), their schedules and task queues; the four workers and their 23 activities; the five workflows step by step](temporal-architecture.svg)
 
 The code follows Temporal's roles: `workflows.py` holds only deterministic code, which the sandbox replays;
 `activities.py` does the I/O; `worker.py` runs one worker per task queue; `temporal_client_cli.py` is a client. `rollout.py` and
@@ -152,27 +189,49 @@ The code follows Temporal's roles: `workflows.py` holds only deterministic code,
 finds each workflow and activity by its name, never its file.
 
 Every client connects as [control/temporal/temporal.toml](../control/temporal/temporal.toml) says: Temporal's own
-environment configuration, which the Python SDK and Temporal's CLI both read. Profile `default` (127.0.0.1:7233) is the
-sites' workers' and make's; `control` (temporal:7233) is the ingest worker's and `make temporal`'s. The `TEMPORAL_*`
+environment configuration, which the Python SDK and Temporal's CLI both read. Profile `default` (127.0.0.1:7233,
+namespace `rollout`) is the rollout workers' and make's; `collect` (127.0.0.1:7233, namespace `collect`) the collect
+workers' and `make plan`'s; `control` (temporal:7233) the ingest worker's and `make temporal`'s. The `TEMPORAL_*`
 variables override a profile. TLS, an API key or another address goes into that file, not into the code.
+
+Two namespaces, as each keeps its closed workflows as long as their use: `rollout`, the pipelines, their hosts' updates,
+the subscriptions and the ingest, 30 days, who approved what; `collect`, the collects and the plans, 12 hours, as their
+metrics are Prometheus's, their logs Loki's and their crawls the snapshots. A collect runs every 5 minutes per site, so
+it would otherwise bury the pipelines: 1,346 collects against 18 pipelines after three days in one namespace. A
+namespace is also where an authorizer grants rights, so an operator's approval rights can be the pipelines' alone.
 
 | Temporal keeps | The state database keeps |
 |---|---|
 | where each pipeline is: its stage and wave, its soak timer, a pending approval, a cancel | the plan: a plan of about 1,000 hosts already passes the 2 MiB Temporal takes as a workflow's input, so the workflow names its pipeline, and its activities read the plan by that name |
-| each host's activity, its outcome, and whether its worker still heartbeats | every event, the record; the locks, as Temporal has no lock across workflows |
+| each host's workflow, its steps and their outcomes, and whether a step's worker still heartbeats | every event, the record; the locks, as Temporal has no lock across workflows |
 | who approved each stage, as the workflow's history | what Grafana and `make report` read, for as long as wanted: Temporal deletes a closed workflow's history after 30 days |
 
-Never retried: a host's update and the plan. Retried until the database answers: the workflow's own events and a
+Never retried: a host's steps that write and the plan. Tried 3 times: a host's steps that only read. Retried until
+the database answers: the workflow's own events and a
 stage's end. The workflow code runs in Temporal's sandbox, which replays it; `rollout.gate()` is passed through
-unchanged. A change to the workflow's code while a pipeline runs may not replay: restart the worker between pipelines,
-or use Temporal's versioning once pipelines overlap (ponytail: not built). The workers mount the repository, and the
-sandbox imports `workflows.py` again for each new run, so an edit reaches a running worker's next workflows but not its
-activities. Restart the workers after every change: prod's collect called the new `drift_pipeline` before its
-worker had it, and that run failed. One workflow's history takes about 3.5
-events per host, so a pipeline of more than about 2,900 hosts nears Temporal's 10,240-event warning: Continue-As-New
-per wave above that (not built). Why not a script that resumes: after a crash mid-flash the BMC may or may not have
-taken the image. The workflow knows which steps finished, and a host whose activity was cut is left for a person, read
-again before anything acts on it.
+unchanged.
+
+**Versions.** A worker runs one build, its code as it started: `constants.BUILD`, a sha256 of the workers' Python and
+requirements.txt. It copies `workflows.py` as it starts, because the sandbox imports that file again for every run and
+would otherwise run an edit under the old build's name (a collect once called an activity its worker didn't have yet).
+In Temporal each worker is a Worker Deployment Version: the deployment is named after its task queue, the build ID is
+the build, and the worker makes it current as it starts; every workflow task in a history records the build that ran
+it. The workflows auto-upgrade: a running pipeline moves to the newest build at its next step. Pinned, a run would stay
+on the build it started on, but only while a worker of that build still runs: a pipeline can wait days for an approval,
+and one worker serves each queue.
+
+So a change must replay. `make site-up` and `make control-up` first replay every running workflow, both namespaces',
+against the new code (`make replay`), and recreate no worker when one can't; a worker is recreated only when its build
+changed. `make test` replays histories recorded from lab runs ([tests/histories](../tests/histories), `make histories`:
+of each workflow, the richest recent run the code replays, its actors and host made generic). A change they can't
+replay needs `workflow.patched()`, or the histories recorded again once no run of the old shape is open. A host's
+workflow ID takes the site's queue from the pipeline's start, not from the worker: a replay runs on a queue of its own.
+
+A pipeline's own history takes about 7 events per host (184 for the lab's 10: each host's child started and ended, and
+the workflow task that follows), so Temporal's 10,240-event warning comes near 1,400 hosts in one pipeline and its
+51,200 limit near 7,000: Continue-As-New per stage or every few waves above that (not built). Why not a script that
+resumes: after a crash mid-flash the BMC may or may not have taken the image. The workflow knows which steps finished,
+and a host whose activity was cut is left for a person, read again before anything acts on it.
 
 ## Firmware supply chain: the ingest's scripts
 
@@ -222,28 +281,28 @@ admin with Docker access can bypass the ingest.
 
 | Layer | Command | What it proves |
 |---|---|---|
-| Unit | `make test`: 49 tests, about 4 s, no BMC | the decisions that stop a bad image, on a real lab BMC's Redfish data ([testdata](../tests/testdata/openbmc-gb200.json)) with one fact changed per case; the workflow in Temporal's time-skipping test server (downloaded once), its activities replaced. `make update` runs it first |
+| Unit | `make test`: 51 tests, about 12 s, no BMC | the decisions that stop a bad image, on a real lab BMC's Redfish data ([testdata](../tests/testdata/openbmc-gb200.json)) with one fact changed per case; the workflow in Temporal's time-skipping test server (downloaded once), its activities replaced; the workflows as they are, replayed against lab histories. `make update` runs it first |
 | Catalog sync | `make catalog-test`: NetBox itself, needs `make control-up` | the [catalog's sync](netbox.md#the-firmware-catalog-in-netbox) from a throwaway git repository through a real data source sync; each field against git, the mapping, a moved approval, a removed image, a bad commit. Rolled back, so NetBox keeps nothing |
-| Mutation | `make mutations`: 83 cases | each safety rule broken the way a careless edit would; the test that guards it must fail. 83 of 83 do |
+| Mutation | `make mutations`: 99 cases | each safety rule broken the way a careless edit would; the test that guards it must fail. 99 of 99 do |
 | Fault injection | `make fault SCENARIO=…` | the real pipeline on the lab's BMCs, past the network boundary the unit tests stop at |
 
 | What [tests/test_rollout.py](../tests/test_rollout.py) covers | Cases |
 |---|---|
 | Pre-flight | go, skip and block as listed above, each on its own |
 | Post-check | target running; health no worse; a manager gone fails; a new failed task fails; `Completed` with the old firmware fails |
-| One host | failure before the reset: nothing to roll back; after it: the version before is reinstalled, not the target; failed or impossible rollback, failed drain or undrain: `needs_attention`; a different BMC than planned is blocked |
-| Gates | strict waves halt on any failure; a later wave over `failure_rate` of its own hosts, exactly the limit passes; a soak failure halts; a wave that can't pass starts no more hosts |
-| The workflow | no stage before its approval, an approval with nothing waiting refused; a host whose worker was lost isn't run again and ends `needs_attention`, halting the gate; a cancel ends a soak unchecked and starts no wave; a refused stage touches no host; a drift starts a pipeline on the site's queue, none when nothing drifted |
-| Change control | a changed or missing input file stops the stage; a stage refuses a host not tagged `writable` before any lock |
-| Locks, events | all or none; a `needs_attention` host keeps its lock; an unlock gives it back with an event of who; the rollout's account can't change or delete an event; events wait for a database that dropped the connection, and a host's end waits for them; each pipeline's result and hosts for the dashboard, a blocked plan halted; a workflow Temporal no longer runs reported incomplete |
-| Drift | a host off its baseline, per component; one on it, one not read, a component Redfish can't update left out; none on prod, none while a pipeline ran in the last day |
-| Collect | each host read by an activity of its own; a host that can't be read left out and named, not the run; the views written after every host's read; a host NetBox dropped, or not read for 3 runs, not served |
+| One host (`HostUpdate`) | failure before the reset: nothing to roll back; after it, or a BMC not back from its reset: the version before is reinstalled, not the target; failed or impossible rollback, failed drain or undrain: `needs_attention`; a step that writes lost with its worker isn't run again and ends `needs_attention`, one that reads runs again; a different BMC than planned is blocked, at pre-flight and again before the push |
+| Gates | strict waves halt on any failure; a later wave over `failure_rate` of its own hosts, exactly the limit passes; a soak failure halts; a wave with failures under `failure_rate` soaks before the next one; a wave that can't pass starts no more hosts |
+| The workflow | no stage before its approval, an approval with nothing waiting refused; each host its own workflow; one whose workflow failed ends `needs_attention`, halting the gate; a host whose update already runs elsewhere is blocked and untouched; a cancel ends a soak unchecked and starts no host, not even its own wave's; a refused stage touches no host |
+| Change control | a changed or missing input file stops the stage; outside the lab, so does a catalog file not committed when planned; a stage refuses a host not tagged `writable` before any lock |
+| Locks, events | all or none; a `needs_attention` host keeps its lock; an unlock gives it back with an event of who, but not while its pipeline may still act on the host; the rollout's account can't change or delete an event; events wait for a database that dropped the connection, and a host's end waits for them; each pipeline's result and hosts for the dashboard, a blocked plan halted; a workflow Temporal no longer runs reported incomplete |
+| Collect | each host read by an activity of its own, 500 at once at most; a host that can't be read left out and named, not the run; the views written after every host's read; a host NetBox dropped, or not read for 3 runs, not served |
 | Inventory | NetBox paging; `writable` only from a tag; a device without an HTTPS address or a properly named account is skipped; the collect reads NetBox's hosts each run: a removed one no longer served and its session logged out; NetBox down, the last list read on |
 | Ingest | packages unsigned, re-signed, tampered with, for another machine or holding a link are refused, and with them the batch; the workflow promotes nothing before an approval, refuses one with nothing waiting, and ends when nothing passed |
+| Replay | each recorded lab history (a pipeline, a host's update, a collect, a subscription) replays against the workflows as they are: a step added, moved or dropped that a running one didn't take fails here |
 | BMC events | a writable host subscribed once, to `/events/<host>` with the receiver's credentials; kept on the next run, deleted with `--remove`; an untagged host never touched |
-| Image cache, attestation, logs | a bad cached copy is deleted; SPDM only when it covers the part; log reads survive Loki down, clock skew, a cleared log, a restart |
+| Image cache, attestation, logs | a bad cached copy is deleted; a copy replaced, or a fetch that failed, is checked again; the push hashes what it sends and refuses an image changed since pre-flight; SPDM only when it covers the part; log reads survive Loki down, clock skew, a cleared log, a restart |
 
-The mutations are 83 careless edits: a downgrade let through, versions compared as text, a sha256 mismatch ignored,
+The mutations are 99 careless edits: a downgrade let through, versions compared as text, a sha256 mismatch ignored,
 the rollback installing the target, the gate halting at exactly `failure_rate`, a held lock let through, a stage
 started without its approval, a lost host's update run again, `writable` taken from a config context, a secret sent
 as a BMC login, a log line lost while Loki is down… The first run found a
