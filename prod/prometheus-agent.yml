@@ -9,5 +9,14 @@ scrape_configs:
   # the rollout worker, started only for a change window: down the rest of the time
   - job_name: rollout-worker
     static_configs: [{targets: ["127.0.0.1:9302"], labels: {site: prod}}]
+  # Each GPU's PCIe Bus-Id by serial, live from a GPU host's own nvidia-smi collector (its Prometheus, through an SSH
+  # tunnel to 127.0.0.1:19090): the host OS assigns the bus and its BMC fills no PCIeFunction BusNumber. The Host
+  # dashboard joins it on serial_number, so a card moved to another slot shows its new bus at once. Down without the
+  # tunnel: the readings then show without a bus
+  - job_name: host-gpu-bus
+    metrics_path: /federate
+    params: {"match[]": ['nvidia_smi_gpu_lost{serial!=""}']}
+    honor_labels: true
+    static_configs: [{targets: ["127.0.0.1:19090"], labels: {site: prod}}]
 remote_write:
   - url: http://127.0.0.1:9090/api/v1/write

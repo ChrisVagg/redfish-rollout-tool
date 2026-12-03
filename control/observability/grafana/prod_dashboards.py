@@ -1,6 +1,5 @@
 """Prod's dashboards, made from lab's: dashboards/lab/*.json into dashboards/prod/, the same panels fixed to site prod,
-and on the pipeline a note that production is read-only. Not the update details, which document the lab's BMC. Edit
-the lab dashboards only; make control-up runs this."""
+and on the pipeline a note that production is read-only. Edit the lab dashboards only; make control-up runs this."""
 import json
 import re
 from pathlib import Path
@@ -24,14 +23,14 @@ BY_PROJECT = [
         "Value #I (count)": "Hosts", "Value #I (min)": "Redfish", "Value #J (max)": "Worst health"}}}]
 
 
-# A dashboard with lab's site, title, folder link, ids, links between dashboards and diagrams made prod's
+# A dashboard with lab's site, title, folder link, ids and links between dashboards made prod's
 def prod(x):
     if isinstance(x, dict):
         return {k: prod(v) for k, v in x.items()}
     if isinstance(x, list):
         return [prod(v) for v in x]
     if isinstance(x, str):
-        return re.sub(r"\blab-(?=fleet|host|pipeline|architecture|stack|rollout|solution)", "prod-",
+        return re.sub(r"\blab-(?=fleet|host|pipeline)", "prod-",
                       re.sub(r"^Lab\b", "Prod", re.sub(r"^lab$", "prod", x)))
     return x
 
@@ -39,8 +38,6 @@ def prod(x):
 if __name__ == "__main__":
     (DASHBOARDS / "prod").mkdir(exist_ok=True)
     for lab in sorted((DASHBOARDS / "lab").glob("*.json")):
-        if lab.stem == "details":  # what a lab BMC was checked to do, not a fleet's
-            continue
         doc = prod(json.loads(lab.read_text()))
         if lab.stem == "pipeline":  # nothing pushes from prod: the note on top, every panel below it
             for panel in doc["panels"]:
@@ -59,7 +56,7 @@ if __name__ == "__main__":
             overrides += [{**o, "matcher": {**o["matcher"], "scope": "nested"}} for o in overrides]
             hosts["options"]["sortBy"] = [{"displayName": "Project", "desc": False}]
         text = json.dumps(doc, indent=1, ensure_ascii=False) + "\n"
-        left = re.findall(r'"[Ll]ab"|"Lab |lab-(?:fleet|host|pipeline|architecture|stack|rollout|solution)', text)
+        left = re.findall(r'"[Ll]ab"|"Lab |lab-(?:fleet|host|pipeline)', text)
         if left:
             raise SystemExit(f"{lab.name}: lab left in the prod dashboard, {sorted(set(left))}: extend prod()")
         (DASHBOARDS / "prod" / lab.name).write_text(text)

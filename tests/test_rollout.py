@@ -1677,19 +1677,17 @@ def test_exposition():
     serials = sorted(s.labels["serial_number"] for s in poller.exposition({"host": "h"}, found, 1.0)
                      if s.name == "redfish_reading")
     assert serials == ["-", "-", "SN1"], serials
-    # and its PCIe Bus-Id, from the host's NetBox config context bus_ids, keyed by that serial number
-    out = poller.exposition({"host": "h", "bus_ids": {"SN1": "00000000:98:00.0"}}, found, 1.0)
-    assert sum((s.labels["serial_number"], s.labels["bus_id"]) == ("SN1", "00000000:98:00.0") for s in out
-               if s.name == "redfish_reading") == 1, out
-    # a PCIeDevice's link (PCIeInterface): its generation and lanes, the maximum as a label, the GPU's serial and bus
+    # but no PCIe Bus-Id: the host OS assigns it to the slot, so the Host dashboard joins it on serial_number
+    assert not any("bus_id" in s.labels for s in poller.exposition({"host": "h"}, found, 1.0)), "bus_id"
+    # a PCIeDevice's link (PCIeInterface): its generation and lanes, the maximum as a label, the GPU's serial
     found["/redfish/v1/Chassis/1/PCIeDevices/GPU1"] = {
         "@odata.type": "#PCIeDevice.v1_19_0.PCIeDevice", "Name": "GPU1Slot1", "SerialNumber": "SN1",
         "PCIeInterface": {"PCIeType": "Gen4", "MaxPCIeType": "Gen5", "LanesInUse": 16, "MaxLanes": 16}}
-    out = poller.exposition({"host": "h", "bus_ids": {"SN1": "00000000:98:00.0"}}, found, 1.0)
+    out = poller.exposition({"host": "h"}, found, 1.0)
     links = sorted((s for s in out if s.name.startswith("redfish_pcie_link_")), key=lambda s: s.name)
     assert [(s.name, s.value, s.labels["max"]) for s in links] == [("redfish_pcie_link_gen", 4, "Gen5"),
                                                                     ("redfish_pcie_link_lanes", 16, "16")] \
-        and links[0].labels["bus_id"] == "00000000:98:00.0", links
+        and links[0].labels["serial_number"] == "SN1" and "bus_id" not in links[0].labels, links
 
 
 

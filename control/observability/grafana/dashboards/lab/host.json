@@ -1993,7 +1993,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "label_replace(label_replace(redfish_reading{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind!~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",context=\"$thermal_context\"}, \"sn\", \" · SN $1\", \"serial_number\", \"([^-].*)\"), \"bus\", \" · bus $1\", \"bus_id\", \"(?:0+:)?([^-].*)\")",
+     "expr": "label_replace(label_replace((redfish_reading{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind!~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",context=\"$thermal_context\"} * on(serial_number) group_left(bus_id) topk by (serial_number) (1, group by (serial_number, bus_id) (label_replace(label_replace(nvidia_smi_gpu_lost{site=\"$site\",serial!=\"\"}, \"serial_number\", \"$1\", \"serial\", \"(.+)\"), \"bus_id\", \"$1\", \"pci_bus_id\", \"(.+)\")))) or on(resource, property) (redfish_reading{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind!~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",context=\"$thermal_context\"} * 1), \"sn\", \" · SN $1\", \"serial_number\", \"([^-].*)\"), \"bus\", \" · bus $1\", \"bus_id\", \"(?:0+:)?([^-].*)\")",
      "legendFormat": "{{sensor}}{{sn}}{{bus}} · {{property}} ({{unit}})",
      "refId": "A",
      "instant": false,
@@ -2315,7 +2315,8 @@
    "transparent": true,
    "repeat": "thermal_context",
    "repeatDirection": "h",
-   "maxPerRow": 2
+   "maxPerRow": 2,
+   "description": "A GPU's line names its serial (from the BMC) and, where the host's own nvidia-smi reaches this stack, its PCIe bus, live: a card moved to another slot shows its new bus at once. The BMC reports no bus."
   },
   {
    "type": "row",

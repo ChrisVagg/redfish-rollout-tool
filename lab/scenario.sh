@@ -12,8 +12,8 @@
 #                 so the old firmware still runs and there's nothing to roll back.
 #   bad-checksum  The image file doesn't match the catalog's sha256: pre-flight blocks every host, none is touched.
 #   no-return     The BMC isn't back within the reset timeout (45 s here; a boot takes about 3 min). The rollback
-#                 reinstalls the version before, but its reset times out too, so nothing is verified:
-#                 needs_attention, left for a person. The BMC comes back later, unverified.
+#                 can't bring it back either: its push finds the BMC still booting, so nothing is verified:
+#                 needs_attention, left for a person. The BMC comes back later on the new build, unverified.
 #   success       A good update, the control: no fault. Every gate passes and every host is updated, the fleet on
 #                 the build it didn't run.
 #   hybrid        Good and bad updates in one rollout: the canary passes its soak, then wave 1 has a good host and two

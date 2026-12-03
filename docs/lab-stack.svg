@@ -272,14 +272,12 @@
       <path class="wire flow" d="M772 652V666" marker-end="url(#rfl-dim)"/>
       <rect class="grp" x="40" y="670" width="820" height="52" rx="8"/><rect class="pc" x="40" y="678" width="3" height="36" rx="1.5"/>
       <text class="name hi" x="100" y="700" text-anchor="middle">Grafana</text>
-      <rect class="box" x="175" y="680" width="192" height="32" rx="6"/>
-      <text class="name" x="271" y="700" text-anchor="middle">Lab · Fleet manager</text>
-      <rect class="box" x="379" y="680" width="132" height="32" rx="6"/>
-      <text class="name" x="445" y="700" text-anchor="middle">Lab · Host</text>
-      <rect class="box" x="523" y="680" width="150" height="32" rx="6"/>
-      <text class="name" x="598" y="700" text-anchor="middle">Lab · Pipeline</text>
-      <rect class="box" x="685" y="680" width="163" height="32" rx="6"/>
-      <text class="name" x="766" y="700" text-anchor="middle" style="font-size:11px">Lab · Update details</text>
+      <rect class="box" x="175" y="680" width="216" height="32" rx="6"/>
+      <text class="name" x="283" y="700" text-anchor="middle">Lab · Fleet manager</text>
+      <rect class="box" x="403" y="680" width="216" height="32" rx="6"/>
+      <text class="name" x="511" y="700" text-anchor="middle">Lab · Host</text>
+      <rect class="box" x="631" y="680" width="217" height="32" rx="6"/>
+      <text class="name" x="739" y="700" text-anchor="middle">Lab · Pipeline</text>
       <!-- the state DB: the rollout worker saves each plan, locks its hosts and adds every event; Grafana reads it -->
       <rect class="box" x="40" y="742" width="820" height="44" rx="8"/><rect class="pc" x="40" y="750" width="3" height="28" rx="1.5"/>
       <text class="name hi" x="450" y="761" text-anchor="middle">State DB · PostgreSQL</text>

@@ -10,7 +10,6 @@ NetBox [shows the catalog](#the-firmware-catalog-in-netbox) and decides nothing.
 | vendor, model, project, rack | manufacturer, device type, tenant, rack |
 | canary, writable | tags; only a tag makes a host writable |
 | how its BMC is reached | the merged site and platform config contexts: TLS verify, retries, deadline, and the names of the env vars holding its account |
-| a GPU's PCIe Bus-Id | the device's local config context `bus_ids`, `{SerialNumber: Bus-Id}` from the host's `nvidia-smi --query-gpu=serial,pci.bus_id --format=csv`: the label `bus_id` beside `serial_number`, where the BMC doesn't report the bus |
 
 A device is skipped when it has no out-of-band IP, isn't reached over HTTPS, or its account isn't named
 `X_USERNAME`/`X_PASSWORD` with both set: an edit in NetBox can't make a tool send another of its secrets (`STATE_DB`,

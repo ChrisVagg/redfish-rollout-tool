@@ -383,9 +383,7 @@ def load_servers(url=NETBOX_URL, site=SITE.name) -> list[dict]:
                 server = {"host": host, "vendor": d["device_type"]["manufacturer"]["name"],
                           "project": (d["tenant"] or {}).get("name"), "rack": (d["rack"] or {}).get("name"),
                           "canary": "canary" in tags or None, "writable": "writable" in tags or None,
-                          "node": d["name"] if d["name"] != host else None,
-                          # {SerialNumber: PCIe Bus-Id} from the host OS (nvidia-smi): the BMC may not report the bus
-                          "bus_ids": obj((d.get("config_context") or {}).get("bus_ids")) or None}
+                          "node": d["name"] if d["name"] != host else None}
                 # unless its context says otherwise, HTTPS with the certificate checked: every reader takes the entry
                 servers.append({"scheme": "https", "verify": True, **context,
                                 **{k: v for k, v in server.items() if v is not None}})
@@ -538,7 +536,7 @@ def exposition(server, found, seconds) -> list[str]:
             # context: the reading's PhysicalContext (CPU, GPU, Memory...), '-' when the BMC reports none
             sn = serial(r)
             labels = {"host": host, "kind": r["kind"], "context": r["context"] or "-", "resource": r["resource"],
-                      "serial_number": sn, "bus_id": text(obj(server.get("bus_ids")).get(sn)),
+                      "serial_number": sn,
                       "sensor": r["name"] or "-", "property": r["property"], "unit": r["unit"] or "-"}
             out.append(sample("redfish_reading", r["value"], **labels))
             th, v = limits.get((r["resource"], r["kind"]), {}), r["value"]
@@ -548,11 +546,11 @@ def exposition(server, found, seconds) -> list[str]:
                 out.append(sample("redfish_reading_crossed", next(
                     (n for n, level in ((3, "Fatal"), (2, "Critical"), (1, "Caution")) if past(level)), 0), **labels))
     # Each PCIe device's link as the BMC reports it (PCIeInterface): its generation and lanes in use, their maximum as a
-    # label; serial_number and bus_id as on a GPU's readings, so a narrowed or retrained link shows beside its sensor
+    # label; serial_number as on a GPU's readings, so a narrowed or retrained link shows beside its sensor. No bus: the
+    # host OS assigns it, so the Host dashboard joins it on serial_number from the host's own nvidia-smi
     for uri, d in of(found, "PCIeDevice"):
-        link, sn = obj(d.get("PCIeInterface")), text(d.get("SerialNumber"))
-        labels = {"host": host, "resource": uri, "name": text(named(d)), "serial_number": sn,
-                  "bus_id": text(obj(server.get("bus_ids")).get(sn))}
+        link = obj(d.get("PCIeInterface"))
+        labels = {"host": host, "resource": uri, "name": text(named(d)), "serial_number": text(d.get("SerialNumber"))}
         if gen := re.fullmatch(r"Gen(\d+)", text(link.get("PCIeType"))):
             out.append(sample("redfish_pcie_link_gen", int(gen[1]), **labels, max=text(link.get("MaxPCIeType"))))
         if isinstance(link.get("LanesInUse"), int):

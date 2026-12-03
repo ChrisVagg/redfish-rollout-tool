@@ -1,7 +1,7 @@
 # Grafana dashboards
 
-Grafana is admin only, no anonymous access. A Lab and a Prod folder hold the same four dashboards, each fixed to
-its site, plus Update details in Lab: only the lab's are in git, and `make control-up` generates the prod ones
+Grafana is admin only, no anonymous access. A Lab and a Prod folder hold the same three dashboards, each fixed to
+its site: only the lab's are in git, and `make control-up` generates the prod ones
 ([prod_dashboards.py](../control/observability/grafana/prod_dashboards.py)). A local **Reports** folder holds incident
 reports on real hosts, git-ignored. Prometheus's admin API (127.0.0.1 only) deletes a pipeline's history:
 `delete_series?match[]={pipeline="<pipeline>"}`, then `clean_tombstones`.
@@ -11,8 +11,6 @@ reports on real hosts, git-ignored. Prometheus's admin API (127.0.0.1 only) dele
 | Fleet manager | BMCs answering, worst health, a row per host; Redfish up, down or updating over time (an update's reset isn't an outage); firmware by model and version, where two versions on one model is drift |
 | Host | one BMC: firmware, how it can be updated and its A/B bank, every component's health, its logs and pushed events, a timeline of them beside the rollout's steps on it, network links, every reading per `PhysicalContext` against its thresholds, its update history from the state database |
 | Pipeline | one rollout: verdict, counts, each host's pre-flight and wave, the gate after each wave, each host's numbered steps, the decision log, timelines, errors, the locks now |
-| Update details (lab) | the [Redfish facts](redfish.md), and per pipeline each host's evidence: pre-flight checks, push, Task, reset, rollback |
-| Architecture | the diagrams |
 
 Each screenshot is a real run: the production fleet, read-only, and the lab's ten BMCs during an update where every
 gate passed and during each [bad update](rollout.md#failure-modes-tested-on-the-lab). The lab emulates only the BMC, so its
@@ -22,7 +20,7 @@ thermal, power and threshold panels are empty; the production screenshots show t
 
 Every BMC at a glance: how many answer, the worst health, a row per host with its equipment and rack, Redfish
 answering over time, firmware per model and version. A BMC that stops answering while a pipeline updates it shows as
-**updating** (blue), not down, so a firmware reset isn't counted as an outage.
+**updating**, not down, so a firmware reset isn't counted as an outage.
 
 The production fleet:
 
@@ -38,7 +36,7 @@ The production fleet:
 </details>
 
 <details>
-<summary>The lab: every BMC, the hosts per firmware version, the BMCs' memory and storage, then <code>no-return</code> and <code>hybrid</code> (5 screenshots)</summary>
+<summary>The lab: every BMC, the hosts per firmware version, the BMCs' memory and storage, then after <code>hybrid</code> (5 screenshots)</summary>
 
 ![Lab · Fleet manager](grafana/lab/fleet.png)
 
@@ -46,11 +44,13 @@ The production fleet:
 
 ![Lab · Fleet manager: the BMCs' memory, storage and crawl times](grafana/lab/fleet-1.png)
 
-During `no-return`: bmc1 isn't back after its reset, `down` at the top of Hosts and red in Redfish answering
+After `hybrid`: bmc4, which refused the image, keeps its aborted Task until it restarts, so it was restarted: a BMC
+down outside an update, `down` at the top of Hosts and red in Redfish answering, where each reset during an update shows
+as updating
 
-![Lab · Fleet manager: bmc1 not answering during no-return](grafana/lab/fleet-down.png)
+![Lab · Fleet manager: bmc4 restarting after hybrid, down](grafana/lab/fleet-down.png)
 
-After `hybrid`: every BMC answers and is OK, but two BMC versions run on one model, the drift the report shows
+Then every BMC answers and is OK, but two BMC versions run on one model, the drift the report shows
 
 ![Lab · Fleet manager: after hybrid, two Manager (BMC) versions on one model](grafana/lab/fleet-drift.png)
 
@@ -161,8 +161,8 @@ runs, nothing to roll back
 
 </details>
 
-**`no-return`**: the BMC wasn't back after its reset, nor after the rollback's: nothing verified, `needs_attention`,
-locked for a person
+**`no-return`**: the BMC wasn't back after its reset, and the rollback couldn't reach it either: nothing verified,
+`needs_attention`, locked for a person
 
 <details>
 <summary>Screenshots (4)</summary>
@@ -201,40 +201,12 @@ in `Exception`. The rollout judges the Task, not the event: `update: Exception`,
 
 </details>
 
-**`bad-checksum`**: pre-flight blocked every host on the image's sha256, so the plan halted and no stage ran;
-Update details shows the one check that failed
+**`bad-checksum`**: pre-flight blocked every host on the image's sha256, so the plan halted and no stage ran
 
 <details>
-<summary>Screenshots (2)</summary>
+<summary>Screenshot</summary>
 
 ![Lab · Pipeline: bad-checksum, halted at the plan, every host blocked](grafana/lab/pipeline-bad-checksum.png)
-
-![Lab · Update details: bad-checksum, image sha256 failed on every host](grafana/lab/pipeline-bad-checksum-checks.png)
-
-</details>
-
-## Update details
-
-The lab only: how a BMC firmware update runs here, with the [Redfish facts](redfish.md) checked against the
-DMTF schemas and on a lab BMC (`OnReset`, the Manager's reset alone, a Task and no Job, nothing staged to cancel) and
-the rollback per resource; then one pipeline's evidence, stage by stage.
-
-The facts, and the rollback per resource the rollout updates
-
-![Lab · Update details: four facts checked against Redfish, and the rollback per resource](grafana/lab/details.png)
-
-<details>
-<summary>The plan's pre-flight, and steps 2 to 4 with the rollback (2 screenshots)</summary>
-
-The plan's pre-flight of every host, each check against every host ✓ or ✗ with why, then step 1's pre-flight again on a
-fresh read, with the BMC's identity
-
-![Lab · Update details: the plan's pre-flight of every host, and step 1's pre-flight again](grafana/lab/details-plan.png)
-
-Steps 2 to 4 and the rollback: the drain, the push with its `OnReset`, the Task, the Manager's reset, each host's
-rollback
-
-![Lab · Update details: the evidence of every host](grafana/lab/details-evidence.png)
 
 </details>
 

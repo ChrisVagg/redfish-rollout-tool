@@ -1,6 +1,6 @@
 # The rollout in depth
 
-The internals behind the [update lifecycle](../README.md#the-update-lifecycle): the pipeline as a Temporal workflow, policy and gates, locks and audit, reports, the faults tried on the lab, the ingest's scripts and the tests.
+The internals behind the [update lifecycle](lifecycle.md): the pipeline as a Temporal workflow, policy and gates, locks and audit, reports, the faults tried on the lab, the ingest's scripts and the tests.
 
 ## Pipeline
 
@@ -114,7 +114,7 @@ so the canary fails and the waves never run:
 | `unhealthy` | the new firmware boots, then fails the post-check | reflash the version before, check again | `rolled_back` |
 | `rejected` | the BMC refuses the image (cut to 8 MiB): Task `Exception` | no reset, old firmware still runs: nothing to roll back | `failed` |
 | `bad-checksum` | the file doesn't match the catalog's sha256 | pre-flight blocks every host; the plan fails | `blocked` |
-| `no-return` | the BMC isn't back within the reset timeout | the rollback's reset times out too: nothing verified, locked for a person | `needs_attention` |
+| `no-return` | the BMC isn't back within the reset timeout | the rollback can't bring it back either (its push finds the BMC still booting, or its own reset times out): nothing verified, locked for a person | `needs_attention` |
 | `hybrid` | canary fine; in wave 1, one good host, one `unhealthy`, one `rejected` | wave 1 is strict: halt; wave 2 never starts | `updated` |
 | `success` | none: a good update to the build the lab doesn't run, the control | every gate passes, each stage approved | `updated`, every host |
 

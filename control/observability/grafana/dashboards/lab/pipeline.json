@@ -187,7 +187,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT extract(epoch FROM ended - started) AS seconds FROM pipeline_results WHERE pipeline = '$pipeline'"
+     "rawSql": "SELECT extract(epoch FROM CASE WHEN result IN ('running', 'awaiting approval') THEN now() ELSE ended END - date_trunc('second', started)) AS seconds FROM pipeline_results WHERE pipeline = '$pipeline'"
     }
    ],
    "fieldConfig": {
