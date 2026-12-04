@@ -69,16 +69,18 @@ A production Supermicro SYS-221H-TNR
 ![Prod · Host: a Supermicro SYS-221H-TNR, its firmware and the health of every component](grafana/prod/supermicro.png)
 
 <details>
-<summary>Its BMC logs, thermal and power, the BMC and its Redfish service (3 screenshots)</summary>
+<summary>Its BMC logs, thermal, power, the BMC and its Redfish service (4 screenshots)</summary>
 
 Its BMC logs over 7 days: Critical and Warning entries, the Maintenance Event Log 99.6 % full (it overwrites its
 oldest entries next), entries over time by severity; then its ComponentIntegrity
 
 ![Prod · Host: the BMC's logs from Loki, and its ComponentIntegrity](grafana/prod/supermicro-logs.png)
 
-![Prod · Host: thermal and power](grafana/prod/supermicro-details.png)
+![Prod · Host: Chassis · Thermal, 7 days: the four L40S GPUs each with its PCIe bus, the CPUs, memory, the NIC, the NVMe and the board, each against its thresholds](grafana/prod/supermicro-thermal.png)
 
-![Prod · Host: the BMC and its Redfish service](grafana/prod/supermicro-details-2.png)
+![Prod · Host: Chassis · Power, 7 days: about 590 W drawn against a 5.2 kW MaxPowerWatts, and both supplies' input at 230 V](grafana/prod/supermicro-power.png)
+
+![Prod · Host: the BMC and its Redfish service: a crawl of about 12.6 s, 20 failed GETs per read, and Redfish answering](grafana/prod/supermicro-bmc.png)
 
 </details>
 

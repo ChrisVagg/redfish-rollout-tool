@@ -1284,11 +1284,20 @@ waves to 5 %, 25 % and 100 %, one host per rack per wave, a halt over 2 %, a 30-
 ![Prod · Fleet manager: every BMC answering, its health, model and rack](docs/grafana/prod/fleet.png)
 
 <details>
-<summary>A production host: a Supermicro SYS-221H-TNR, its firmware, health, logs, thermal and power (2 screenshots)</summary>
+<summary>A production host: a Supermicro SYS-221H-TNR with four L40S GPUs, its firmware, health, logs, thermal and power, the BMC and its Redfish service (5 screenshots)</summary>
 
 ![Prod · Host: a Supermicro SYS-221H-TNR, its firmware and the health of every component](docs/grafana/prod/supermicro.png)
 
 ![Prod · Host: the BMC's logs from Loki, and its ComponentIntegrity](docs/grafana/prod/supermicro-logs.png)
+
+Its readings over 7 days, one panel per `PhysicalContext`, each against its thresholds (the dashed lines). Each GPU
+carries the PCIe bus the host's own nvidia-smi reports, joined on its serial; serial numbers are masked here.
+
+![Prod · Host: Chassis · Thermal, 7 days: the four L40S GPUs each with its PCIe bus, the CPUs, memory, the NIC, the NVMe and the board, each against its thresholds](docs/grafana/prod/supermicro-thermal.png)
+
+![Prod · Host: Chassis · Power, 7 days: about 590 W drawn against a 5.2 kW MaxPowerWatts, and both supplies' input at 230 V](docs/grafana/prod/supermicro-power.png)
+
+![Prod · Host: the BMC and its Redfish service: a crawl of about 12.6 s, 20 failed GETs per read, and Redfish answering](docs/grafana/prod/supermicro-bmc.png)
 
 </details>
 
