@@ -61,7 +61,7 @@ Then every BMC answers and is OK, but two BMC versions run on one model, the dri
 One BMC in full: its firmware, how Redfish can update it and whether it reports an A/B bank (a second image, inactive,
 staged or armed, beside the running one), every component's health worst first, its logs from Loki, the events it
 pushed, and a timeline that puts both beside each step a rollout took on it (counts stay on the logs alone: a pushed
-event usually shows again as a log entry), its network links, every reading per `PhysicalContext` against its caution and critical thresholds, and every firmware
+event usually shows again as a log entry), its network links, every reading per `PhysicalContext` against its caution and upper critical thresholds, and every firmware
 update of the host from the state database.
 
 A production Supermicro SYS-221H-TNR
