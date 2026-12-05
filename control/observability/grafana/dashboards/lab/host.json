@@ -2004,7 +2004,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind!~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",context=\"$thermal_context\",threshold!~\".*Fatal\"}",
+     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind!~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",context=\"$thermal_context\",threshold!~\".*Fatal|LowerCritical\"}",
      "legendFormat": "{{sensor}} · {{property}} {{threshold}} ({{unit}})",
      "refId": "B",
      "instant": false,
@@ -2362,7 +2362,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind=~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",kind=\"$power_kind\",threshold!~\".*Fatal\"}",
+     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Chassis/.*\",kind=~\"Power|Voltage|Current|Energy.*|Frequency|ChargeAh\",kind=\"$power_kind\",threshold!~\".*Fatal|LowerCritical\"}",
      "legendFormat": "{{sensor}} · {{property}} {{threshold}} ({{unit}})",
      "refId": "B",
      "instant": false,
@@ -2719,7 +2719,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Systems/.*\",kind=\"$system_kind\",threshold!~\".*Fatal\"}",
+     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Systems/.*\",kind=\"$system_kind\",threshold!~\".*Fatal|LowerCritical\"}",
      "legendFormat": "{{sensor}} · {{property}} {{threshold}} ({{unit}})",
      "refId": "B",
      "instant": false,
@@ -3076,7 +3076,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Managers/.*\",kind=\"$manager_kind\",threshold!~\".*Fatal\"}",
+     "expr": "redfish_reading_threshold{site=\"$site\",host=\"$host\",resource=~\"/redfish/v1/Managers/.*\",kind=\"$manager_kind\",threshold!~\".*Fatal|LowerCritical\"}",
      "legendFormat": "{{sensor}} · {{property}} {{threshold}} ({{unit}})",
      "refId": "B",
      "instant": false,
